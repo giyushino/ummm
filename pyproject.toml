@@ -1,0 +1,81 @@
+[project]
+name = "ummm"
+version = "0.1.0"
+description = "sample from any causal lm torchure can train, with the same module"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name="giyushino", email="allanzhang440@gmail.com" }]
+requires-python = ">=3.12,<3.15"
+keywords = ["pytorch", "inference", "reinforcement learning"]
+dependencies = [
+    "torchure",
+    "torch>=2.13,<2.17",
+]
+
+[project.scripts]
+ummm = "ummm.cli:main"
+
+[project.optional-dependencies]
+# chat templates (ummm chat, LLM.chat)
+chat = ["jinja2>=3.1"]
+# tests/load.py writes small repos to load
+test = ["jinja2>=3.1", "safetensors>=0.4"]
+
+# the same torch builds as torchure's pyproject.toml, repeated because uv does
+# not inherit them from a path dependency. keep the version equal to
+# torchure's: two torch builds would make the drift numbers meaningless.
+#
+#   uv sync                                      cuda 13.2 (nvidia driver >= 580)
+#   uv sync --no-default-groups --group cu126    cuda 12.6, for older drivers
+#   uv sync --no-default-groups --group cpu      cpu only
+[dependency-groups]
+cu132 = ["torch==2.14.1"]
+cu126 = ["torch==2.14.1"]
+cpu = ["torch==2.14.1"]
+
+[tool.uv]
+default-groups = ["cu132"]
+conflicts = [[{ group = "cu132" }, { group = "cu126" }, { group = "cpu" }]]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torchure = { path = "../torchure", editable = true }
+torch = [
+    { index = "pytorch-cu132", group = "cu132" },
+    { index = "pytorch-cu126", group = "cu126" },
+    { index = "pytorch-cpu", group = "cpu" },
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ummm*"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# defaults (E4/E7/E9 pycodestyle errors + F pyflakes) plus B bugbear, which
+# catches real bugs (mutable defaults, raise NotImplemented, silent zips).
+# ratchet more rules in over time; don't add formatting churn retroactively.
+extend-select = ["B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ummm", "torchure"]

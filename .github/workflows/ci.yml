@@ -1,0 +1,52 @@
+# ruff and the cpu tests. tests/gpu_check.py and bench/ need a gpu and are run
+# by hand. torchure is checked out next to this repo, at the commit in
+# TORCHURE_COMMIT: bump that on purpose.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff@0.14.0 check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.14", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ummm
+      - id: pin
+        run: echo "commit=$(cat ummm/TORCHURE_COMMIT)" >> "$GITHUB_OUTPUT"
+      # a private torchure needs a `token:` here that can read it
+      - uses: actions/checkout@v4
+        with:
+          repository: giyushino/torchure
+          ref: ${{ steps.pin.outputs.commit }}
+          path: torchure
+      - uses: astral-sh/setup-uv@v5
+      - name: install (cpu torch)
+        working-directory: ummm
+        run: |
+          # (a system python may lack the headers cpu compiling needs)
+          uv venv --managed-python -p ${{ matrix.python-version }}
+          uv pip install --no-sources --torch-backend=cpu "torch==2.14.1" -e ../torchure -e '.[test]'
+      - name: tests
+        working-directory: ummm
+        run: .venv/bin/python tests/run_all.py -j 2

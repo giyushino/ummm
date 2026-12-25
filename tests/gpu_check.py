@@ -1,0 +1,178 @@
+"""
+what the cpu suite can't cover: flex decode kernels and recorded cuda graphs
+against the reference, bf16 drift against the training forward, no recompiles.
+refuses a gpu someone is using.
+
+run: python tests/gpu_check.py <gpu> [model names] [--drift-out notes/drift.json]
+one model takes about a minute, mostly compiling; give each its own process
+(and gpu) to run them side by side.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import time
+from dataclasses import replace
+
+
+def free_or_exit(gpu: str) -> None:
+    used = subprocess.run(["nvidia-smi", f"--id={gpu}", "--query-gpu=memory.used",
+                           "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True)
+    if int(used.stdout) > 500:
+        raise SystemExit(f"gpu {gpu} has {used.stdout.strip()} MiB in use; not starting")
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("gpu")
+parser.add_argument("models", nargs="*")
+parser.add_argument("--drift-out")
+parser.add_argument("--allow-shared", action="store_true", help="another check is on this gpu")
+args = parser.parse_args()
+if not args.allow_shared:
+    free_or_exit(args.gpu)
+os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
+
+import torch  # noqa: E402
+from common import MODELS, VOCAB, build, reference  # noqa: E402
+
+import torchure.models.moe as moe_layer  # noqa: E402
+from ummm import Engine, Request, SamplingParams  # noqa: E402
+from ummm.drift import compare, score  # noqa: E402
+
+# the tiny models again, wide enough for the real kernels
+WIDE = {
+    "qwen3": {"emb_dim": 512, "head_dim": 64, "num_heads": 8, "num_kv_heads": 4, "ffn_dim": 1024},
+    "llama3": {"emb_dim": 512, "num_heads": 8, "num_kv_heads": 4, "ffn_dim": 1024},
+    "olmo3": {"emb_dim": 512, "head_dim": 64, "num_heads": 8, "num_kv_heads": 8, "ffn_dim": 1024,
+              "sliding_window": 150},
+    "looped": {"emb_dim": 512, "head_dim": 64, "num_heads": 8, "num_kv_heads": 4, "ffn_dim": 1024},
+    "kimi": {"emb_dim": 512, "num_heads": 8, "head_dim": 64, "qk_nope_dim": 64, "qk_rope_dim": 32,
+             "v_head_dim": 64, "q_lora_rank": 128, "kv_lora_rank": 128, "latent_dim": 256,
+             "moe_dim": 256, "num_experts": 16, "experts_per_token": 4, "shared_dim": 256,
+             "dense_dim": 1024},
+    "inkling2": {"emb_dim": 512, "num_heads": 8, "num_kv_heads": 4, "head_dim": 64,
+                 "sliding_window": 150, "rel_dim": 16, "rel_extent": 100, "num_experts": 16,
+                 "experts_per_token": 4, "expert_dim": 256, "log_scale_floor": 200},
+}
+
+
+def requests(seed: int) -> list[Request]:
+    g = torch.Generator().manual_seed(seed)
+    lengths = (1, 60, 127, 128, 129, 300, 17, 250, 90, 200)
+    news = (60, 200, 8, 150, 30, 100, 1, 200, 120, 40)
+    return [Request(torch.randint(0, VOCAB, (n,), generator=g).tolist(), n=1 + i % 4,
+                    max_new_tokens=new, seed=i,
+                    sampling=SamplingParams(1.0, top_k=10) if i == 4 else SamplingParams())
+            for i, (n, new) in enumerate(zip(lengths, news, strict=True))]
+
+
+def fixed_grouped_linear(x, weight, counts):
+    group = torch.searchsorted(counts.cumsum(0), torch.arange(len(x), device=x.device), right=True)
+    return torch.einsum("mi,moi->mo", x, weight[group].to(x.dtype))
+
+
+def paged(model, pages: int) -> Engine:
+    """max_slots at full length would take 49 pages; one sequence needs 10."""
+    plan = Engine._plan_pages
+    Engine._plan_pages = lambda self, plan, slots, *_: (slots, pages)
+    try:
+        return Engine(model, max_slots=12, max_len=512, dtype=torch.float32, compile=True,
+                      paged=True, verbose=False)
+    finally:
+        Engine._plan_pages = plan
+
+
+def check(name: str) -> dict:
+    """
+    fp32 tests the logic: compiled, recorded flex kernels give the reference
+    decoder's tokens. bf16 tests the rounding: the drift is no more than what
+    bf16 already costs the trainer. (bf16 tokens can't be compared with
+    another kernel's: one last bit flips a sample now and then.)
+    """
+    from torch._dynamo.utils import counters
+
+    counters.clear()
+    began = time.perf_counter()
+    MODELS[name] = (MODELS[name][0], {**MODELS[name][1], **WIDE[name]})
+    model = build(name, std=0.03).cuda()
+    for m in model.modules():
+        if hasattr(m, "init_buffers"):
+            m.init_buffers()
+    moe = any("router" in n for n, _ in model.named_buffers())
+    work, out, warmup = requests(1), {}, 0.0
+
+    def tokens(rollouts):
+        return [r.tokens for r in rollouts]
+
+    def run(e, repeatable: bool):
+        nonlocal warmup
+        warmup += e.warmup()
+        graphs = counters["stats"]["unique_graphs"]
+        got = e.generate(work)
+        if e._fixed_prefill:    # attention with a bias compiles each prompt shape it meets, once
+            graphs = counters["stats"]["unique_graphs"]
+        again = tokens(e.generate(work)) == tokens(got)
+        assert again or not repeatable, "not repeatable"
+        assert counters["stats"]["unique_graphs"] == graphs, "recompiled after warmup"
+        assert set(e.runner.graphs) == set(e.runner.sizes), "a batch size has no graph"
+        assert [len(r.tokens) for r in got] == [n for r in work for n in r.limits]
+        return got
+
+    # torchure's fp32 expert loop reads the counts back to the cpu, so it can't
+    # be recorded (bf16 has a kernel). the same product at a fixed shape:
+    real, moe_layer.grouped_linear = moe_layer.grouped_linear, fixed_grouped_linear
+    e = Engine(model, max_slots=12, max_len=512, dtype=torch.float32, compile=True, verbose=False)
+    got = run(e, True)
+    assert any(len(r.tokens) <= 60 for r in got)
+    moe_layer.grouped_linear = real
+    with torch.device("cuda"):
+        for r in [r for r in got if len(r.tokens) <= 60]:
+            assert r.tokens == reference(model, work[r.request], r.sample)[0], "not the reference's"
+    exact = score(model, got, autocast=False)
+    out["fp32"] = compare(got, exact)
+    assert out["fp32"]["max_abs"] < 1e-3, out["fp32"]
+    # a paged cache changes nothing, also when it is so small that rollouts wait in cpu memory
+    for pages in (53, 10) if not moe else ():
+        p = paged(model, pages)
+        assert tokens(run(p, True)) == tokens(got), f"{pages} pages: not the same tokens"
+        assert bool(p.stats["parked"]) == (pages == 10), p.stats
+        del p
+    # a refresh reaches the recorded graphs, and the first weights come back exactly
+    moe_layer.grouped_linear = fixed_grouped_linear
+    old = {n: p.detach().clone() for n, p in model.named_parameters()}
+    e.refresh_weights({n: p * 1.5 for n, p in old.items()})
+    assert tokens(e.generate(work)) != tokens(got)
+    e.refresh_weights(old)
+    assert tokens(e.generate(work)) == tokens(got)
+    del e
+    moe_layer.grouped_linear = real
+
+    # what fsdp trains in: bf16 parameters, buffers as they are
+    for p in model.parameters():
+        p.data = p.data.bfloat16()
+    # moe dispatch adds in whatever order the gpu gets to: no two bf16 runs agree
+    half = run(Engine(model, max_slots=12, max_len=512, compile=True, verbose=False), not moe)
+    out["bf16"] = compare(half, score(model, half, autocast=False))
+    if not moe:
+        half = run(Engine(model, max_slots=12, max_len=512, compile=True, paged=True, verbose=False), True)
+        out["bf16 paged"] = compare(half, score(model, half, autocast=False))
+        assert out["bf16 paged"]["mean_abs"] < 1.5 * out["bf16"]["mean_abs"], out
+    out["trainer bf16 - fp32"] = compare(
+        [replace(r, logprobs=s) for r, s in zip(got, exact, strict=True)],
+        score(model, got, autocast=False))
+    assert out["bf16"]["mean_abs"] < 1.5 * out["trainer bf16 - fp32"]["mean_abs"], out
+    breaks = dict(counters["graph_break"])
+    print(f"ok  {name} in {time.perf_counter() - began:.0f}s, warmup {warmup:.0f}s in all, "
+          f"graph breaks {breaks or 'none'}")
+    for kind, d in out.items():
+        print(f"      {kind:20s}" + "  ".join(f"{k} {v:.1e}" for k, v in d.items()
+                                             if isinstance(v, float)))
+    return out
+
+
+if __name__ == "__main__":
+    drift = {name: check(name) for name in args.models or WIDE}
+    if args.drift_out:
+        with open(args.drift_out, "w") as f:
+            json.dump(drift, f, indent=1)
