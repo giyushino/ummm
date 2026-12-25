@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # files that are not made of run_all-style test functions
-SKIP = {"common.py", "run_all.py", "gpu_check.py"}
+SKIP = {"common.py", "run_all.py", "gpu_check.py", "gpu_local.py"}
 
 
 def names(path: Path) -> list[str]:

@@ -29,10 +29,12 @@ DEFAULT_MAX_LEN = 4096
 
 def load(name: str, *, max_slots: int | str = "auto", max_len: int | None = None,
          dtype: torch.dtype | None = None, device: str | torch.device | None = None,
-         compile: bool = False, quiet: bool = False, **engine_options) -> LLM:
+         compile: bool = False, quantize: str | None = None, quiet: bool = False,
+         **engine_options) -> LLM:
     """
     a Hugging Face model, ready to generate: "org/name", "org/name@revision"
     or a local directory. nothing else is required; what was chosen is printed.
+    quantize="int4": 4-bit weights, for a small gpu (quant.py).
     raises UnsupportedModel, before any weights are read, for a family
     torchure has no model for.
     """
@@ -52,7 +54,7 @@ def load(name: str, *, max_slots: int | str = "auto", max_len: int | None = None
         ) from None
 
     device, dtype = _placement(device, dtype)
-    _check_fits(name, family, model_config, device, dtype)
+    _check_fits(name, family, model_config, device, dtype, quantize)
     tokenizer, settings = _tokenizer(reader)
     generation = _optional_json(reader, "generation_config.json")
     chat = None
@@ -65,14 +67,14 @@ def load(name: str, *, max_slots: int | str = "auto", max_len: int | None = None
         name, from_hf(location, family), tokenizer, device=device, dtype=dtype, chat=chat,
         sampling=_sampling(generation), stop_ids=_stop_ids(tokenizer, settings, generation, config),
         max_len=max_len or min(context, DEFAULT_MAX_LEN), max_slots=max_slots, compile=compile,
-        quiet=quiet, **engine_options,
+        quantize=quantize, quiet=quiet, **engine_options,
     )
 
 
 def load_checkpoint(config: str | dict, step: int, *, max_slots: int | str = "auto",
                     max_len: int | None = None, dtype: torch.dtype | None = None,
                     device: str | torch.device | None = None, compile: bool = False,
-                    quiet: bool = False, **engine_options) -> LLM:
+                    quantize: str | None = None, quiet: bool = False, **engine_options) -> LLM:
     """a torchure training run at `step`. config: its json's path, or the loaded dict."""
     from torchure.inference.chat import ChatFormat, conversation_source
     from torchure.inference.common import load_config, load_model_and_tokenizer
@@ -89,13 +91,18 @@ def load_checkpoint(config: str | dict, step: int, *, max_slots: int | str = "au
         f"{config['run_name']} @ step {step}", model, tokenizer, device=device, dtype=dtype,
         chat=chat, sampling=SamplingParams(), stop_ids=sorted(stop_ids),
         max_len=max_len or min(config["data"]["seq_len"], DEFAULT_MAX_LEN), max_slots=max_slots,
-        compile=compile, quiet=quiet, **engine_options,
+        compile=compile, quantize=quantize, quiet=quiet, **engine_options,
     )
 
 
 def _assemble(name, model, tokenizer, *, device, dtype, chat, sampling, stop_ids, max_len,
-              max_slots, compile, quiet, **engine_options) -> LLM:
+              max_slots, compile, quantize, quiet, **engine_options) -> LLM:
     from ummm.engine import Engine
+
+    count = sum(p.numel() for p in model.parameters())
+    if _is_int4(quantize):
+        from ummm.quant import quantize_
+        quantize_(model, device, dtype)
 
     # parameters only: rope's inv_freq and the router biases keep their dtype.
     # a tied weight is one Parameter, so it stays tied
@@ -108,8 +115,8 @@ def _assemble(name, model, tokenizer, *, device, dtype, chat, sampling, stop_ids
     if not quiet:
         filters = "".join(f", {k} {v}" for k, v, off in (
             ("top_k", sampling.top_k, 0), ("top_p", sampling.top_p, 1.0)) if v != off)
-        print(f"{name}: {sum(p.numel() for p in model.parameters()) / 1e9:.2f}B params, "
-              f"{str(dtype).removeprefix('torch.')} on {device}, {engine.max_slots} slots x "
+        print(f"{name}: {count / 1e9:.2f}B params, "
+              f"{'4-bit weights, ' if quantize else ''}{str(dtype).removeprefix('torch.')} on {device}, {engine.max_slots} slots x "
               f"{engine.max_len} tokens, temperature {sampling.temperature}{filters}, "
               f"{'chat template' if chat else 'no chat template'}")
     return LLM(engine, tokenizer, chat=chat, sampling=sampling, stop_ids=stop_ids, name=name)
@@ -129,16 +136,29 @@ def _placement(device, dtype) -> tuple[torch.device, torch.dtype]:
     return device, dtype or (torch.bfloat16 if device.type == "cuda" else torch.float32)
 
 
-def _check_fits(name, family, model_config, device, dtype) -> None:
+def _is_int4(quantize: str | None) -> bool:
+    if quantize not in (None, "int4"):
+        raise ValueError(f"quantize {quantize!r} is not 'int4' or None")
+    return quantize is not None
+
+
+def _check_fits(name, family, model_config, device, dtype, quantize=None) -> None:
     """a model that can't fit fails here, not after downloading it."""
+    from ummm.quant import quantized_bytes
+
+    small = _is_int4(quantize)
     if device.type != "cuda":
         return
     with torch.device("meta"):
-        params = sum(p.numel() for p in build_model(family, model_config).parameters())
-    need, (free, _) = params * dtype.itemsize, torch.cuda.mem_get_info(device)
+        model = build_model(family, model_config)
+    full = sum(p.numel() for p in model.parameters()) * dtype.itemsize
+    need = quantized_bytes(model, dtype) if small else full
+    free, _ = torch.cuda.mem_get_info(device)
     if need >= free:
-        raise MemoryError(f"{name}: the weights take {need / 2**30:.1f} GiB in {dtype}, "
-                          f"{device} has {free / 2**30:.1f} GiB free")
+        raise MemoryError(f"{name}: the weights take {need / 2**30:.1f} GiB"
+                          f"{' in 4 bits' if small else f' in {dtype}'}, "
+                          f"{device} has {free / 2**30:.1f} GiB free"
+                          + ("" if small else ". quantize=\"int4\" (--quantize int4) takes about a third"))
 
 
 def _optional_json(reader, path: str) -> dict:
