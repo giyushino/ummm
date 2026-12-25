@@ -16,18 +16,29 @@ import torch.nn as nn
 
 
 def inference_copy(model: nn.Module, dtype: torch.dtype, device: torch.device,
-                   shape_of: Callable[[nn.Parameter], tuple[int, ...]] | None = None) -> nn.Module:
+                   shape_of: Callable[[nn.Parameter], tuple[int, ...]] | None = None,
+                   share: bool = False) -> nn.Module:
     """
     the same modules with new, UNINITIALIZED parameters: no hooks, no compiled
     or patched forwards. needs no config, so it works for any model class.
     parameters get `dtype`, buffers keep theirs (rope frequencies and router
     biases must not be rounded). a tied weight stays tied.
+
+    share: parameters and buffers ARE the model's tensors, not new ones.
     """
+    if share:
+        for name, p in model.named_parameters():
+            if p.device != device or (p.is_floating_point() and p.dtype != dtype):
+                raise ValueError(
+                    f"can't share {name}: it is {p.dtype} on {p.device}, the engine computes with "
+                    f"{dtype} on {device}. fp32 weights trained under autocast need autocast=True")
     base = nn.Module().__dict__.keys()
     params: dict[int, nn.Parameter] = {}
 
     def new_param(p: nn.Parameter) -> nn.Parameter:
-        if id(p) not in params:
+        if id(p) not in params and share:
+            params[id(p)] = nn.Parameter(p.detach(), requires_grad=False)
+        elif id(p) not in params:
             shape = tuple(p.shape) if shape_of is None else shape_of(p)
             kind = dtype if p.is_floating_point() else p.dtype
             params[id(p)] = nn.Parameter(torch.empty(shape, dtype=kind, device=device),
@@ -54,7 +65,8 @@ def inference_copy(model: nn.Module, dtype: torch.dtype, device: torch.device,
         for name, p in old._parameters.items():
             new._parameters[name] = None if p is None else new_param(p)
         for name, b in old._buffers.items():
-            new._buffers[name] = None if b is None else b.detach().to(device, copy=True)
+            new._buffers[name] = None if b is None else (
+                b.detach() if share else b.detach().to(device, copy=True))
         new._non_persistent_buffers_set = set(old._non_persistent_buffers_set)
         for name, m in old._modules.items():
             new._modules[name] = None if m is None else clone(m)
@@ -62,6 +74,8 @@ def inference_copy(model: nn.Module, dtype: torch.dtype, device: torch.device,
         return new
 
     out = clone(model)
+    if share:
+        return out      # (same device, so nothing cached is stale)
     for new, old in zip(out.modules(), model.modules(), strict=True):
         if hasattr(new, "init_buffers"):
             new.init_buffers()      # drops cached tensors that live on the old device
@@ -69,6 +83,28 @@ def inference_copy(model: nn.Module, dtype: torch.dtype, device: torch.device,
                 if b is not None:
                     new._buffers[name].copy_(b)
     return out
+
+
+def realias(target: nn.Module, source: nn.Module) -> bool:
+    """
+    point a shared copy at the source's tensors again, where the source has
+    replaced one instead of writing into it. returns whether any had moved:
+    recorded cuda graphs still read the old address then.
+    """
+    moved = False
+    for named in ("named_parameters", "named_buffers"):
+        old = dict(getattr(source, named)())
+        for name, mine in getattr(target, named)():
+            theirs = old[name]
+            if mine.data_ptr() == theirs.data_ptr():
+                continue
+            if (mine.shape, mine.dtype, mine.device) != (theirs.shape, theirs.dtype, theirs.device):
+                raise ValueError(f"{name} was {tuple(mine.shape)} {mine.dtype} on {mine.device} when "
+                                 f"the engine was made and is {tuple(theirs.shape)} {theirs.dtype} on "
+                                 f"{theirs.device} now: make a new engine")
+            mine.data = theirs.detach()
+            moved = True
+    return moved
 
 
 def _named(source) -> tuple[Iterable[tuple[str, torch.Tensor]], nn.Module | None]:

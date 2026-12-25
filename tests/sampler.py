@@ -92,5 +92,21 @@ def test_temperature():
         assert abs(want - logprob[row]) < 1e-5
 
 
+def test_short():
+    """the bounded sort draws the full sort's tokens, also with bf16's many ties."""
+    from ummm.sampler import SHORT, sample_short
+    g = torch.Generator().manual_seed(0)
+    for vocab in (97, 5000):
+        logits = (torch.randn(4000, vocab, generator=g) * 2.5).to(torch.bfloat16)
+        temperature = torch.rand(4000, generator=g) * 1.5
+        temperature[:100] = 0
+        u = torch.rand(4000, generator=g, dtype=torch.float64)
+        top_k = torch.randint(1, min(SHORT, vocab) // 2, (4000,), generator=g)
+        top_p = torch.rand(4000, generator=g) * 0.9 + 0.1
+        want = sample(logits, temperature, u, top_k, top_p)
+        got = sample_short(logits, temperature, u, top_k, top_p)
+        assert torch.equal(want[0], got[0]) and torch.equal(want[1], got[1])
+
+
 if __name__ == "__main__":
     run_all(globals())

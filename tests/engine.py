@@ -267,6 +267,19 @@ def check_compiled(name: str, attention: str):
     assert counters["stats"]["unique_graphs"] == graphs, "recompiled after warmup"
 
 
+def test_reserve():
+    """memory kept free: as ever on large gpus, on small ones by how much prefill can hold."""
+    G = module.GIB
+    assert module._reserve(94 * G, 4096) == 94 * G // 20
+    assert module._reserve(24 * G, 4096) == 2 * G
+    assert module._reserve(8 * G, 4096) == 1.25 * G
+    assert module._reserve(8 * G, module.PREFILL_TOKENS) == 2 * G
+    # "auto" where nothing fits beside 2 GiB: 8b in 4 bits on 8 GB
+    assert module._few_slots(int(2.1 * G), 8 * G, int(0.57 * G), 4096) == 1
+    assert module._few_slots(int(1.7 * G), 8 * G, int(0.57 * G), 4096) == 0
+    assert module._few_slots(int(2.1 * G), 94 * G, int(0.57 * G), 4096) == 0
+
+
 for _name in ("qwen3", "olmo3", "looped", "inkling2", "kimi"):
     for _attention in ("sdpa", "flex"):
         globals()[f"test_compiled_{_name}_{_attention}"] = functools.partial(

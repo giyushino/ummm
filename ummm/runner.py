@@ -10,23 +10,38 @@ between steps but ask, a little late, which slots have finished.
 """
 
 import contextlib
+from contextlib import nullcontext
 import time
 import warnings
 
 import torch
 
+from torchure.models.decode_state import KVSpec
 from torchure.models.moe import allow_compiled_graphs
-from ummm.sampler import sample, uniform
+from ummm.sampler import sample, sample_short, uniform
 from ummm.slots import Decode, PagedStore, Prefill, SlotStore
+from ummm.speculate import Speculator
 
 MAX_STOPS = 8
+FILTERS = {"short": sample_short, "full": sample}
+# (rows, width) pairs that a prefill compiled for each shape may meet: both are powers of 2
+PREFILL_SHAPES = 32
+# compiled graphs that all the engines of this process may need. they share the
+# models' code, and torch's limit is per piece of code
+_graphs = 0
+
+
+def _allow_graphs(more: int) -> None:
+    global _graphs
+    _graphs += more
+    allow_compiled_graphs(_graphs)
 
 
 class Runner:
     def __init__(self, model, plan, slots: int, capacity: int, device: torch.device,
                  dtype: torch.dtype, *, autocast: bool, flex: bool, compile: bool,
                  cuda_graphs: bool, need_graphs: bool, sizes: tuple[int, ...],
-                 pages: int | None = None):
+                 pages: int | None = None, guesses: int | None = None):
         self.model, self.device = model, device
         self.slots, self.capacity = slots, capacity
         self.autocast, self.flex = autocast, flex
@@ -60,10 +75,16 @@ class Runner:
         self.rows = torch.arange(slots, device=device)
         self.steps: dict[int, Decode] = {}
         self.graphs: dict[int, tuple] = {}
+        self.filter_graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
         self._pool = None
+        self._stream = None
         self.warm = False
         self._compiled = False          # inside a step that should run compiled blocks
         self._sample = sample
+        if device.type == "cuda" and not all(
+                isinstance(spec, KVSpec) for visit in plan for spec in visit.values()):
+            _allow_graphs(PREFILL_SHAPES)       # torchure compiles parts of these also when we don't
+        self.speculator = None if guesses is None else Speculator(self, guesses)
         if compile:
             self._compile_blocks()
             self._sample = torch.compile(sample, dynamic=False)
@@ -85,7 +106,9 @@ class Runner:
         prefill stays eager: its shapes vary, and big matmuls dominate it.
         """
         units = self._units()
-        allow_compiled_graphs(len(units) * len(self.sizes))
+        wide = 0 if self.speculator is None else (
+            len(self.speculator.sizes) * len(self.speculator.extents))
+        _allow_graphs(len(units) * (len(self.sizes) + wide))
         for unit in units:
             eager = unit.forward
             compiled = torch.compile(eager, dynamic=False)
@@ -131,6 +154,8 @@ class Runner:
         self.generated[dst] = 0
         self.active[dst] = True
         self._advance(dst, self.logits[dst], filtered, sample)
+        if self.speculator is not None:
+            self.speculator.observe(dst)
 
     # decode
 
@@ -166,23 +191,42 @@ class Runner:
         self.active[rows] = active & ~stopped & (count < self.budget[rows])
 
     @torch.no_grad()
-    def step(self, n: int, extent: int, filtered: bool) -> None:
-        """one token for slots 0..n-1. extent: a bound on the longest live row."""
+    def step(self, n: int, extent: int, filters: str | None) -> None:
+        """
+        one token for slots 0..n-1. extent: a bound on the longest live row.
+        filters: None if no live row has any, "short" if sample_short can do
+        them, else "full"
+        """
         graphs = self.graphs.get(n)
         self._compiled = True
         try:
             if graphs is not None:
-                graphs[0].replay()
-                if not filtered:
-                    graphs[1].replay()
-                    return
+                with torch.cuda.device(self.device):
+                    graphs[0].replay()
+                    (graphs[1] if filters is None else self._filter_graph(n, filters)).replay()
+                return
             else:
                 # compiled code needs fixed shapes; eager can skip the unused cache
                 self._forward(n, None if self.compile else extent)
-            # filtering sorts the vocabulary: only steps that ask for it pay
-            self._advance(self.rows[:n], self.logits[:n], filtered, sample if filtered else self._sample)
+            self._advance(self.rows[:n], self.logits[:n], filters is not None,
+                          self._sample if filters is None else FILTERS[filters])
         finally:
             self._compiled = False
+
+    def _filter_graph(self, n: int, filters: str) -> torch.cuda.CUDAGraph:
+        """recorded when first needed: most runs use one kind, or none."""
+        if (n, filters) not in self.filter_graphs:
+            self.filter_graphs[n, filters] = self._record(
+                lambda: self._advance(self.rows[:n], self.logits[:n], True, FILTERS[filters]))
+        return self.filter_graphs[n, filters]
+
+    def forget(self) -> None:
+        """tensors that recorded graphs read have moved: `warmup` has to record again."""
+        self.graphs.clear()
+        self.filter_graphs.clear()
+        if self.speculator is not None:
+            self.speculator.graphs.clear()
+        self.warm = False
 
     # moving slots
 
@@ -216,13 +260,25 @@ class Runner:
         """
         assert not self.active.any(), "warmup needs an idle engine"
         began = time.perf_counter()
+        ctx = torch.cuda.device(self.device) if self.device.type == "cuda" else nullcontext()
+        with ctx:
+            return self._warmup_body(began)
+
+    def _warmup_body(self, began: float) -> float:
+        # dedicated capture stream warmed up before capture so cuBLAS initializes
+        # on non-zero cuda devices (default torch.cuda.graph stream fails on cuda:1+)
+        if self.device.type == "cuda" and self.cuda_graphs and self._stream is None:
+            self._stream = torch.cuda.Stream(self.device)
+        stream_ctx = (torch.cuda.stream(self._stream)
+                      if self._stream is not None else nullcontext())
         # largest first: smaller graphs then fit in the memory it reserved
         for n in reversed(self.sizes):
-            for _ in range(3):
-                self.step(n, 1, False)
+            with stream_ctx:
+                for _ in range(3):
+                    self.step(n, 1, None)
             if self.cuda_graphs:
                 try:
-                    self.graphs[n] = (self._record(lambda n=n: self._forward(n, None)),
+                    self.graphs[n] = (self._record_forward(lambda n=n: self._forward(n, None)),
                                       self._record(lambda n=n: self._advance(
                                           self.rows[:n], self.logits[:n], False, self._sample)))
                 except RuntimeError as error:
@@ -235,22 +291,42 @@ class Runner:
                     self.cuda_graphs = False
                     self.graphs.clear()
                 else:
-                    self.step(n, 1, False)
+                    self.step(n, 1, None)
+        if self.speculator is not None:
+            self.speculator.warmup()
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         self.warm = True
         return time.perf_counter() - began
 
+    def _record_forward(self, forward) -> torch.cuda.CUDAGraph:
+        """
+        cublas keeps one scratch buffer per stream, and all recording is on the
+        same stream. left there, a buffer from this engine's graph memory would
+        be used by the next engine's graphs, also after this engine is gone:
+        an illegal memory access. so every recording makes its own.
+        """
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            torch._C._cuda_clearCublasWorkspaces()
+            try:
+                return self._record(forward)
+            finally:
+                torch._C._cuda_clearCublasWorkspaces()
+
     def _record(self, fn) -> torch.cuda.CUDAGraph:
         """record fn's kernels. it runs nothing now and touches no python on replay."""
-        torch.cuda.synchronize(self.device)
-        if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
-        graph = torch.cuda.CUDAGraph()
-        self._compiled = True
-        try:
-            with torch.cuda.graph(graph, pool=self._pool):
-                fn()
-        finally:
-            self._compiled = False
-        return graph
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            if self._pool is None:
+                self._pool = torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
+            self._compiled = True
+            if self._stream is None:
+                self._stream = torch.cuda.Stream(self.device)
+            try:
+                with torch.cuda.graph(graph, pool=self._pool, stream=self._stream):
+                    fn()
+            finally:
+                self._compiled = False
+            return graph

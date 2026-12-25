@@ -28,21 +28,24 @@ parser.add_argument("gpu")
 parser.add_argument("models", nargs="*")
 parser.add_argument("--drift-out")
 parser.add_argument("--allow-shared", action="store_true", help="another check is on this gpu")
+parser.add_argument("--prefill-gpu", help="a second one, to hand prompts over from")
 args = parser.parse_args()
 if not args.allow_shared:
-    free_or_exit(args.gpu)
-os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu
+    for used in filter(None, (args.gpu, args.prefill_gpu)):
+        free_or_exit(used)
+os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(filter(None, (args.gpu, args.prefill_gpu)))
 
 import torch  # noqa: E402
 from common import MODELS, VOCAB, build, reference  # noqa: E402
 
 import torchure.models.moe as moe_layer  # noqa: E402
-from ummm import Engine, Request, SamplingParams  # noqa: E402
+from ummm import Disaggregated, Engine, Request, SamplingParams  # noqa: E402
 from ummm.drift import compare, score  # noqa: E402
 
 # the tiny models again, wide enough for the real kernels
 WIDE = {
-    "qwen3": {"emb_dim": 512, "head_dim": 64, "num_heads": 8, "num_kv_heads": 4, "ffn_dim": 1024},
+    # (5 query heads per kv head, as qwen3 14b: not a power of 2, see attend_step)
+    "qwen3": {"emb_dim": 512, "head_dim": 64, "num_heads": 10, "num_kv_heads": 2, "ffn_dim": 1024},
     "llama3": {"emb_dim": 512, "num_heads": 8, "num_kv_heads": 4, "ffn_dim": 1024},
     "olmo3": {"emb_dim": 512, "head_dim": 64, "num_heads": 8, "num_kv_heads": 8, "ffn_dim": 1024,
               "sliding_window": 150},
@@ -51,7 +54,7 @@ WIDE = {
              "v_head_dim": 64, "q_lora_rank": 128, "kv_lora_rank": 128, "latent_dim": 256,
              "moe_dim": 256, "num_experts": 16, "experts_per_token": 4, "shared_dim": 256,
              "dense_dim": 1024},
-    "inkling2": {"emb_dim": 512, "num_heads": 8, "num_kv_heads": 4, "head_dim": 64,
+    "inkling2": {"emb_dim": 512, "num_heads": 12, "num_kv_heads": 4, "head_dim": 64,
                  "sliding_window": 150, "rel_dim": 16, "rel_extent": 100, "num_experts": 16,
                  "experts_per_token": 4, "expert_dim": 256, "log_scale_floor": 200},
 }
@@ -63,7 +66,8 @@ def requests(seed: int) -> list[Request]:
     news = (60, 200, 8, 150, 30, 100, 1, 200, 120, 40)
     return [Request(torch.randint(0, VOCAB, (n,), generator=g).tolist(), n=1 + i % 4,
                     max_new_tokens=new, seed=i,
-                    sampling=SamplingParams(1.0, top_k=10) if i == 4 else SamplingParams())
+                    sampling={4: SamplingParams(1.0, top_k=10), 9: SamplingParams(1.0, top_p=0.8)}.get(
+                        i, SamplingParams()))
             for i, (n, new) in enumerate(zip(lengths, news, strict=True))]
 
 
@@ -138,6 +142,15 @@ def check(name: str) -> dict:
         assert tokens(run(p, True)) == tokens(got), f"{pages} pages: not the same tokens"
         assert bool(p.stats["parked"]) == (pages == 10), p.stats
         del p
+    # prompts computed by a second engine, into rows and into pages
+    first = Engine(model, max_slots=4, max_len=320, dtype=torch.float32, verbose=False,
+                   device="cuda:1" if args.prefill_gpu else "cuda:0")
+    takers = [e] + ([paged(model, 53)] if not moe else [])
+    for taker in takers:
+        with Disaggregated([first], [taker]) as d:
+            for _ in range(2):
+                assert tokens(d.generate(work)) == tokens(got), "not the same tokens handed over"
+    del first, takers, taker, d
     # a refresh reaches the recorded graphs, and the first weights come back exactly
     moe_layer.grouped_linear = fixed_grouped_linear
     old = {n: p.detach().clone() for n, p in model.named_parameters()}
@@ -145,6 +158,8 @@ def check(name: str) -> dict:
     assert tokens(e.generate(work)) != tokens(got)
     e.refresh_weights(old)
     assert tokens(e.generate(work)) == tokens(got)
+    # (the next engine records while this one waits for the garbage collector:
+    # its graphs must not use anything that goes away with this one)
     del e
     moe_layer.grouped_linear = real
 

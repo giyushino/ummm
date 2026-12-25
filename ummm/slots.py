@@ -29,6 +29,12 @@ def _shapes(spec, capacity: int, dtype: torch.dtype) -> list[tuple[tuple[int, ..
     return [(spec.shape, spec.dtype)]
 
 
+def slot_shapes(plan: Plan, tokens: int, dtype: torch.dtype) -> list[tuple[int, ...]]:
+    """what SlotStore.save returns for a slot holding `tokens`."""
+    return [shape for visit in plan for spec in visit.values()
+            for shape, _ in _shapes(spec, tokens, dtype)]
+
+
 def slot_bytes(plan: Plan, capacity: int, dtype: torch.dtype) -> int:
     """memory one slot takes."""
     return sum(
@@ -71,6 +77,12 @@ class PagedStore:
         """pages src to pages dst."""
         for pool in self._pools():
             pool[:, dst] = pool[:, src]
+
+    def load(self, state: list[torch.Tensor], pages: torch.Tensor) -> None:
+        """a prompt in SlotStore.save's layout, (heads, tokens, dim), into `pages` in order."""
+        for pool, x in zip(self._pools(), state, strict=True):
+            x = F.pad(x, (0, 0, 0, -x.size(1) % BLOCK))
+            pool[:, pages] = x.unflatten(1, (-1, BLOCK)).to(pool.dtype)
 
     def save(self, pages: torch.Tensor) -> list[torch.Tensor]:
         """the contents of some pages, in cpu memory."""

@@ -14,6 +14,8 @@ _GOLDEN = 0x9E3779B97F4A7C15
 _M1, _M2 = 0xBF58476D1CE4E5B9, 0x94D049BB133111EB
 # tokens per bucket of the two-level cdf
 _BUCKET = 512
+# the largest top_k that sample_short takes
+SHORT = 128
 
 
 def _signed(x: int) -> int:
@@ -105,4 +107,22 @@ def sample(logits: torch.Tensor, temperature: torch.Tensor, u: torch.Tensor,
     else:
         probs = filtered(scaled, top_k, top_p).softmax(-1)
     token = torch.where(greedy, scaled.argmax(-1), inverse_cdf(probs, u))
+    return token, (scaled.gather(-1, token[:, None]) - norm)[:, 0]
+
+
+def sample_short(logits: torch.Tensor, temperature: torch.Tensor, u: torch.Tensor,
+                 top_k: torch.Tensor, top_p: torch.Tensor):
+    """
+    `sample` with filters, for rows that all have 1 <= top_k < SHORT or temperature 0:
+    it sorts the SHORT best tokens and not the vocabulary. the same tokens, unless
+    more than SHORT are tied for a place in the top k.
+    """
+    greedy = temperature <= 0
+    scaled = logits.float() / torch.where(greedy, 1.0, temperature)[:, None]
+    norm = scaled.logsumexp(-1, keepdim=True)
+    # in order of token id, so that ties fall as they do in the full sort
+    index = scaled.topk(min(SHORT, scaled.size(-1)), sorted=False).indices.sort(-1).values
+    probs = filtered(scaled.gather(-1, index), top_k, top_p).softmax(-1)
+    token = index.gather(-1, inverse_cdf(probs, u)[:, None])[:, 0]
+    token = torch.where(greedy, scaled.argmax(-1), token)
     return token, (scaled.gather(-1, token[:, None]) - norm)[:, 0]

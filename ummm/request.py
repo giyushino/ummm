@@ -3,6 +3,8 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from ummm.sampler import SHORT
+
 
 @dataclass(frozen=True)
 class SamplingParams:
@@ -27,6 +29,11 @@ class SamplingParams:
     @property
     def is_filtered(self) -> bool:
         return self.temperature > 0 and (self.top_k > 0 or self.top_p < 1)
+
+    @property
+    def is_short(self) -> bool:
+        """sampler.sample_short can draw it."""
+        return self.temperature == 0 or 0 < self.top_k < SHORT
 
     @property
     def is_exact(self) -> bool:
