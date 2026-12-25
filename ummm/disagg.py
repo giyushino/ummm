@@ -332,7 +332,7 @@ class Disaggregated:
                 else:
                     for e in [e for e, i in ids.items() if i == index]:
                         engine.cancel(e)
-            items = handoff = done = None      # (or the last prompts' memory stays taken)
+            items = handoff = None      # (or the last prompts' memory stays taken)
             out = engine.step()
             with self._changed:
                 before = d.waiting, d.idle
