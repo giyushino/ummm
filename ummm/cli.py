@@ -2,12 +2,14 @@
     ummm generate --model Qwen/Qwen3-0.6B "The capital of France is"
     ummm generate --model Qwen/Qwen3-0.6B --prompts prompts.jsonl --out out.jsonl
     ummm chat --model Qwen/Qwen3-0.6B
+    ummm serve --model Qwen/Qwen3-0.6B      # an openai api on localhost:8000
 
 --config run.json --step N instead of --model samples a torchure checkpoint.
 """
 
 import argparse
 import json
+import os
 
 
 def read_prompts(path: str) -> list:
@@ -39,7 +41,8 @@ def _load(args):
     if bool(args.model) == bool(args.config) or (args.config and args.step is None):
         raise SystemExit("name one model: --model NAME, or --config FILE --step N")
     options = {"max_slots": args.max_slots, "max_len": args.max_len, "device": args.device,
-               "compile": args.compile}
+               "compile": args.compile, "quantize": args.quantize,
+               "speculate": args.speculate}
     if args.model:
         return load(args.model, **options)
     return load_checkpoint(args.config, args.step, **options)
@@ -100,6 +103,20 @@ def chat(args) -> None:
             print(answer)
 
 
+def serve(args) -> None:
+    import torch
+
+    from ummm.server import serve as run
+
+    cuda = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda"
+    args.compile = cuda and not args.eager
+    llm = _load(args)
+    if args.compile:
+        print("compiling the decode step ...", flush=True)
+        print(f"compiled in {llm.engine.warmup():.0f} s")
+    run(llm, args.host, args.port, api_key=args.api_key)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="ummm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -122,6 +139,10 @@ def main(argv: list[str] | None = None) -> None:
     common.add_argument("--device", default=None)
     common.add_argument("--compile", action="store_true",
                         help="slower to start, faster to run: for many prompts")
+    common.add_argument("--quantize", choices=("int4",), help="4-bit weights, for a small gpu")
+    common.add_argument("--speculate", type=int, default=None, metavar="K",
+                        help="guess K tokens ahead (try 8) where the answer repeats the prompt, "
+                             "as in editing code: for one or a few users")
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("generate", parents=[common], help="complete prompts")
     sub.add_argument("prompt", nargs="?")
@@ -132,5 +153,12 @@ def main(argv: list[str] | None = None) -> None:
     sub = commands.add_parser("chat", parents=[common], help="talk to a model")
     sub.add_argument("--system", default=None)
     sub.set_defaults(run=chat)
+    sub = commands.add_parser("serve", parents=[common], help="an openai-compatible http server")
+    sub.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to be reachable from outside")
+    sub.add_argument("--port", type=int, default=8000)
+    sub.add_argument("--api-key", default=os.environ.get("UMMM_API_KEY"),
+                     help="ask clients for this key; default: $UMMM_API_KEY")
+    sub.add_argument("--eager", action="store_true", help="don't compile: starts at once, runs slower")
+    sub.set_defaults(run=serve)
     args = parser.parse_args(argv)
     args.run(args)
