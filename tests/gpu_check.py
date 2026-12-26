@@ -41,6 +41,7 @@ from common import MODELS, VOCAB, build, reference  # noqa: E402
 import torchure.models.moe as moe_layer  # noqa: E402
 from ummm import Disaggregated, Engine, Request, SamplingParams  # noqa: E402
 from ummm.drift import compare, score  # noqa: E402
+from ummm.handoff import Handoff, _copy_stream  # noqa: E402
 
 # the tiny models again, wide enough for the real kernels
 WIDE = {
@@ -186,7 +187,39 @@ def check(name: str) -> dict:
     return out
 
 
+def check_device() -> None:
+    """a gpu named without its number is the one its tensors are on."""
+    model = build("llama3")
+    e = Engine(model, max_slots=2, max_len=64, device="cuda", verbose=False)
+    assert e.device == next(e.model.parameters()).device == torch.device("cuda:0"), e.device
+    print("ok  device")
+
+
+def check_copy() -> None:
+    """a handoff dropped while its copy still waits: its memory must not be used before."""
+    a, b = torch.device("cuda:0"), torch.device("cuda:1")
+    x = torch.rand(8192, 8192, device=a)
+    for last in (128, 64):      # all of one shape, and not
+        shapes = [(8, 4096, 128)] * 15 + [(8, 4096, last)]
+        for _ in range(3):      # (the first is slow to allocate, and so proves little)
+            h = Handoff(Request([1]), [torch.full(s, 7.0, device=a) for s in shapes],
+                        torch.full((1000,), 7.0, device=a), 0)
+            torch.cuda.synchronize(a)
+            with torch.cuda.stream(_copy_stream(a)):
+                for _ in range(20):
+                    x @ x
+            moved = h.to(b)
+            del h
+            after = [torch.full(s, -1.0, device=a) for s in shapes]
+            assert all((t == 7).all() for t in moved.tensors), "overwritten before it was copied"
+            del after, moved
+    print("ok  copy")
+
+
 if __name__ == "__main__":
+    check_device()
+    if args.prefill_gpu:
+        check_copy()
     drift = {name: check(name) for name in args.models or WIDE}
     if args.drift_out:
         with open(args.drift_out, "w") as f:

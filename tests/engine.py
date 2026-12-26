@@ -267,6 +267,21 @@ def check_compiled(name: str, attention: str):
     assert counters["stats"]["unique_graphs"] == graphs, "recompiled after warmup"
 
 
+def test_prefill_batches():
+    """prompts share a prefill unless that is mostly padding; the least width is free."""
+    e = engine(build("qwen3"), max_slots=16, max_len=1024)
+
+    def batches(*lengths):
+        return [(sorted(b), width) for b, width in e._batches(list(lengths), lambda n: n)]
+
+    assert batches(1, 5, 18, 30, 64) == [([1, 5, 18, 30, 64], 64)]
+    assert batches(20, 1000, 500, 600) == [([600, 1000], 1024), ([500], 512), ([20], 64)]
+    assert [len(b) for b, _ in batches(*[8] * 40)] == [16, 16, 8]
+    e._fixed_prefill = True     # powers of 2 from 128
+    assert batches(3, 40, 100) == [([3, 40, 100], 128)]
+    assert batches(3, 300, 200) == [([300], 512), ([200], 256), ([3], 128)]
+
+
 def test_reserve():
     """memory kept free: as ever on large gpus, on small ones by how much prefill can hold."""
     G = module.GIB

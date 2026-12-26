@@ -1,5 +1,6 @@
 """a computed prompt on its way from one engine to another."""
 
+import threading
 from dataclasses import dataclass, replace
 
 import torch
@@ -27,71 +28,45 @@ class Handoff:
     def tensors(self) -> list[torch.Tensor]:
         return [*self.state, self.logits]
 
-    @property
-    def bytes(self) -> int:
-        return sum(t.nbytes for t in self.tensors)
-
-    def move_async(
-        self,
-        device: torch.device | str,
-        wait_event: torch.cuda.Event | None = None,
-    ) -> tuple["Handoff", torch.cuda.Event | None]:
+    def to(self, device: torch.device | str) -> "Handoff":
         """
-        non-blocking copy to `device` on a dedicated copy stream. packs
-        equal-shaped kv tensors in bounded chunks (~130 MB max temp buffer) so
-        paged decode GPUs with tight free VRAM do not OOM.
+        a copy on `device`, ready for whatever its current stream runs next. between
+        two gpus nothing waits on the cpu: it runs on the source's copy stream, which
+        must already wait for whatever computes these tensors.
         """
-        device = torch.device(device)
-        source = self.logits.device
+        device, source = torch.device(device), self.logits.device
         if source == device:
-            return self, wait_event
+            return self
         if source.type != "cuda" or device.type != "cuda":
-            if wait_event is not None:
-                wait_event.synchronize()
             moved = [t.to(device) for t in self.tensors]
-            return replace(self, state=moved[:-1], logits=moved[-1]), None
+            return replace(self, state=moved[:-1], logits=moved[-1])
 
         stream = _copy_stream(source)
-        if wait_event is not None:
-            stream.wait_event(wait_event)
+        # the caller may drop these before the copy has run: their memory must not
+        # go to the next prefill until it has
+        for t in self.tensors:
+            t.record_stream(stream)
         with torch.cuda.device(source), torch.cuda.stream(stream):
-            if self.state and len({(t.shape, t.dtype) for t in self.state}) == 1:
-                moved_state: list[torch.Tensor] = []
+            if len({(t.shape, t.dtype) for t in self.state}) == 1:
+                # packed, but in chunks: a paged decode gpu has little memory to spare
+                state = []
                 for start in range(0, len(self.state), _PACK_CHUNK):
-                    chunk = self.state[start : start + _PACK_CHUNK]
-                    stacked = torch.stack(chunk)
-                    moved_state.extend(stacked.to(device, non_blocking=True).unbind(0))
-                    stacked.record_stream(stream)
+                    packed = torch.stack(self.state[start : start + _PACK_CHUNK])
+                    state.extend(packed.to(device, non_blocking=True).unbind(0))
             else:
-                moved_state = [t.to(device, non_blocking=True) for t in self.state]
-                for t in self.state:
-                    t.record_stream(stream)
-            moved_logits = self.logits.to(device, non_blocking=True)
-            self.logits.record_stream(stream)
-            done = torch.cuda.Event()
-            done.record(stream)
-        return replace(self, state=moved_state, logits=moved_logits), done
-
-    def to(
-        self,
-        device: torch.device | str,
-        wait_event: torch.cuda.Event | None = None,
-    ) -> "Handoff":
-        """a copy on `device`, synchronized with `device`'s current stream."""
-        moved, done = self.move_async(device, wait_event=wait_event)
-        if done is not None:
-            dev = torch.device(device)
-            if dev.type == "cuda":
-                with torch.cuda.device(dev):
-                    torch.cuda.current_stream(dev).wait_event(done)
-        return moved
+                state = [t.to(device, non_blocking=True) for t in self.state]
+            logits = self.logits.to(device, non_blocking=True)
+            done = stream.record_event()
+        torch.cuda.current_stream(device).wait_event(done)
+        return replace(self, state=state, logits=logits)
 
 
 _streams: dict[torch.device, torch.cuda.Stream] = {}
+_streams_lock = threading.Lock()     # prefill and decode threads both ask
 
 
 def _copy_stream(device: torch.device) -> torch.cuda.Stream:
-    if device not in _streams:
-        with torch.cuda.device(device):
+    with _streams_lock:
+        if device not in _streams:
             _streams[device] = torch.cuda.Stream(device)
-    return _streams[device]
+        return _streams[device]

@@ -121,7 +121,8 @@ def sample_short(logits: torch.Tensor, temperature: torch.Tensor, u: torch.Tenso
     scaled = logits.float() / torch.where(greedy, 1.0, temperature)[:, None]
     norm = scaled.logsumexp(-1, keepdim=True)
     # in order of token id, so that ties fall as they do in the full sort
-    index = scaled.topk(min(SHORT, scaled.size(-1)), sorted=False).indices.sort(-1).values
+    # (of the logits as they come: the temperature keeps their order, and bf16 is faster)
+    index = logits.topk(min(SHORT, logits.size(-1)), sorted=False).indices.sort(-1).values
     probs = filtered(scaled.gather(-1, index), top_k, top_p).softmax(-1)
     token = index.gather(-1, inverse_cdf(probs, u)[:, None])[:, 0]
     token = torch.where(greedy, scaled.argmax(-1), token)

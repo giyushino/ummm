@@ -18,7 +18,7 @@ from typing import Self
 
 import torch
 
-from ummm.engine import PREFILL_TOKENS, Engine
+from ummm.engine import Engine
 from ummm.handoff import Handoff, _copy_stream
 from ummm.request import Request, Rollout
 
@@ -30,8 +30,8 @@ PREFILL_IN_FLIGHT = 2
 @dataclass(eq=False)
 class _Decoder:
     engine: Engine
-    # (id, prompt, copy_done_event), or (id, None, None) to cancel
-    inbox: deque[tuple[int, Handoff | None, torch.cuda.Event | None]] = field(default_factory=deque)
+    # (id, prompt), or (id, None) to cancel
+    inbox: deque[tuple[int, Handoff | None]] = field(default_factory=deque)
     waiting: int = 0        # as the engine last said
     running: int = 0
     idle: bool = True
@@ -39,7 +39,7 @@ class _Decoder:
     @property
     def queued(self) -> int:
         """samples without a slot."""
-        return self.waiting + sum(h.request.n for _, h, _ in self.inbox if h is not None)
+        return self.waiting + sum(h.request.n for _, h in self.inbox if h is not None)
 
 
 class Disaggregated:
@@ -146,7 +146,7 @@ class Disaggregated:
             self._queue = deque(item for item in self._queue if item[0] != request)
             self._out = deque(r for r in self._out if r.request != request)
             for d in self._decoders:    # (whichever has it)
-                d.inbox.append((request, None, None))
+                d.inbox.append((request, None))
             self._changed.notify_all()
 
     @property
@@ -250,15 +250,11 @@ class Disaggregated:
             if len(in_flight) >= PREFILL_IN_FLIGHT:
                 in_flight.popleft().synchronize()
             made = engine.prefill([r for _, r in batch])
-            pf_event = None
             if engine.device.type == "cuda":
-                with torch.cuda.device(engine.device):
-                    pf_event = torch.cuda.Event()
-                    pf_event.record()
-                    # Handoff.to() runs on _copy_stream(source), so ordering it after pf_event
-                    # guarantees prefill finishes before peer copy without CPU sync
-                    _copy_stream(engine.device).wait_event(pf_event)
-                in_flight.append(pf_event)
+                # Handoff.to copies on this stream: only once the prompts are computed
+                computed = torch.cuda.current_stream(engine.device).record_event()
+                _copy_stream(engine.device).wait_event(computed)
+                in_flight.append(computed)
             # queue handoffs immediately on prefill GPU (keeps paged decode GPU VRAM free)
             with self._changed:
                 for (index, _), handoff in zip(batch, made, strict=True):
@@ -267,15 +263,15 @@ class Disaggregated:
                             self._decoders,
                             key=lambda d: (d.queued + d.running) / d.engine.max_slots,
                         )
-                        target.inbox.append((index, handoff, pf_event))
+                        target.inbox.append((index, handoff))
                 self._prefilling -= 1
                 self._changed.notify_all()
             del made
 
     def _next_batch(self, engine: Engine) -> list[tuple[int, Request]]:
         """
-        group queued prompts of similar length (<= 2x padding) so short prompts
-        never get padded to a long prompt's width. if shorter prompts wait
+        group queued prompts of similar length (Engine._fits_batch) so short
+        prompts never get padded to a long prompt's width. if shorter prompts wait
         behind a long one, let up to 2 short batches go first (bounded fairness).
         """
         if not self._queue:
@@ -300,12 +296,9 @@ class Disaggregated:
         rest = []
         for item in items:
             n = len(item[1].prompt_ids)
-            new_lo, new_hi = min(lo, n), max(hi, n)
-            if (len(batch) < engine.max_slots
-                    and new_hi <= 2 * new_lo
-                    and new_hi * (len(batch) + 1) <= PREFILL_TOKENS):
+            if engine._fits_batch(len(batch) + 1, min(lo, n), max(hi, n)):
                 batch.append(item)
-                lo, hi = new_lo, new_hi
+                lo, hi = min(lo, n), max(hi, n)
             else:
                 rest.append(item)
         self._queue = deque(rest)
@@ -325,8 +318,8 @@ class Disaggregated:
                 d.inbox.clear()
                 d.idle = False
                 # counted until the engine has them
-                d.waiting += sum(h.request.n for _, h, _ in items if h is not None)
-            for index, handoff, _ in items:
+                d.waiting += sum(h.request.n for _, h in items if h is not None)
+            for index, handoff in items:
                 if handoff is not None:
                     ids[engine.submit(handoff)] = index
                 else:

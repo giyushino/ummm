@@ -9,10 +9,9 @@ recorded cuda graph per batch size enough, and it leaves the cpu nothing to do
 between steps but ask, a little late, which slots have finished.
 """
 
-import contextlib
-from contextlib import nullcontext
 import time
 import warnings
+from contextlib import nullcontext
 
 import torch
 
@@ -77,7 +76,9 @@ class Runner:
         self.graphs: dict[int, tuple] = {}
         self.filter_graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
         self._pool = None
-        self._stream = None
+        # what graphs are recorded on. warmup runs steps on it first, so that cublas is set
+        # up there: on a gpu other than the first, recording fails on a fresh stream
+        self._stream = torch.cuda.Stream(device) if cuda_graphs else None
         self.warm = False
         self._compiled = False          # inside a step that should run compiled blocks
         self._sample = sample
@@ -120,7 +121,7 @@ class Runner:
 
     def _context(self):
         if not self.autocast:
-            return contextlib.nullcontext()
+            return nullcontext()
         return torch.autocast(self.device.type, dtype=torch.bfloat16)
 
     def _head(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -265,15 +266,9 @@ class Runner:
             return self._warmup_body(began)
 
     def _warmup_body(self, began: float) -> float:
-        # dedicated capture stream warmed up before capture so cuBLAS initializes
-        # on non-zero cuda devices (default torch.cuda.graph stream fails on cuda:1+)
-        if self.device.type == "cuda" and self.cuda_graphs and self._stream is None:
-            self._stream = torch.cuda.Stream(self.device)
-        stream_ctx = (torch.cuda.stream(self._stream)
-                      if self._stream is not None else nullcontext())
         # largest first: smaller graphs then fit in the memory it reserved
         for n in reversed(self.sizes):
-            with stream_ctx:
+            with nullcontext() if self._stream is None else torch.cuda.stream(self._stream):
                 for _ in range(3):
                     self.step(n, 1, None)
             if self.cuda_graphs:
@@ -322,10 +317,11 @@ class Runner:
                 self._pool = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
             self._compiled = True
-            if self._stream is None:
-                self._stream = torch.cuda.Stream(self.device)
             try:
-                with torch.cuda.graph(graph, pool=self._pool, stream=self._stream):
+                # (thread_local: filters are recorded while other engines' threads run, and
+                # by default their allocations would fail until this is done)
+                with torch.cuda.graph(graph, pool=self._pool, stream=self._stream,
+                                      capture_error_mode="thread_local"):
                     fn()
             finally:
                 self._compiled = False

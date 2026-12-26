@@ -177,6 +177,9 @@ class Engine:
                              "copy=False already uses the model itself")
         param = next(model.parameters())
         self.device = param.device if device is None else torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            # as tensors name it: "cuda" and "cuda:0" are not equal
+            self.device = torch.device("cuda", torch.cuda.current_device())
         if not copy and self.device != param.device:
             raise ValueError("copy=False uses the model where it is: it can't take a device")
         cuda = self.device.type == "cuda"
@@ -706,11 +709,18 @@ class Engine:
         while items:
             batch = [items.pop()]       # the longest sets the width
             width = self._width(length(batch[0]))
-            while (items and len(batch) < self.max_slots
-                   and (len(batch) + 1) * width <= PREFILL_TOKENS
-                   and width <= 2 * length(items[-1])):
+            while items and self._fits_batch(len(batch) + 1, length(items[-1]), length(batch[0])):
                 batch.append(items.pop())
             yield batch, width
+
+    def _fits_batch(self, rows: int, shortest: int, longest: int) -> bool:
+        """
+        whether prompts of these lengths should share a prefill: at most half of a
+        row is padding, unless the batch has the least width there is anyway.
+        """
+        width = self._width(longest)
+        return (rows <= self.max_slots and rows * width <= PREFILL_TOKENS
+                and width <= max(self._width(1), 2 * shortest))
 
     def _width(self, longest: int) -> int:
         if self._fixed_prefill:

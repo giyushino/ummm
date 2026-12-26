@@ -2,6 +2,23 @@
 
 Newest first. What was decided and measured, and on what evidence.
 
+## 2026-12-25: review: handoff race, short prompts, topk
+
+- **A handoff between two gpus could be overwritten while it was copied.** The packed path did not
+  tell the allocator that the copy stream still read the source, so the next prefill could take that memory.
+  With the copy stream held up on purpose, 16 of 16 tensors were wrong in 3 of 4 trials; 0 with the sources
+  recorded on it. Whether the live benchmarks below were hit is unknown: they don't compare tokens.
+- **`device="cuda"`** is now resolved to its number. It was not equal to the `cuda:0` of tensors, so
+  a handoff's copy waited on another stream than the one told to wait for the prefill.
+- **Prompts under 32 tokens were never batched** (64 for kimi and inkling2): widths round up to 64 and
+  the 2x padding rule looked at the raw length. 128 prompts of 18 to 30 tokens, 64 new, Qwen3 0.6B: prefill
+  2,108 -> 26 ms, all of it 2,303 -> 224 ms. `Disaggregated` now uses the same rule.
+- **Recording a filter's graph could fail another engine's thread** ("operation not permitted when
+  stream is capturing"): they are recorded on first use, while prefill runs. Now captured `thread_local`.
+  Seen in `tests/gpu_check.py` for 4 of 6 models. **The fix has not run on a gpu yet.**
+- `sample_short` takes its topk from the logits as they come: 0.44 ms against 0.67 in bf16, 256 rows.
+  Not yet measured in a whole step.
+
 ## 2026-12-25: disaggregated prefill/decode fixes (multi-GPU graphs, batch bucketing, chunked DMA)
 
 Follow-up to the disaggregated baseline below (`torchure 9aa6e9e`, `ummm c9a5211+`, H100 NVL

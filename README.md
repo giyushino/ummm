@@ -130,8 +130,8 @@ prefill = Engine(model, max_slots=16, max_len=8192, device="cuda:1")
 with Disaggregated([prefill], [decode]) as engine: ...
 ```
 
-For GRPO batches use one full engine per gpu instead. Copies between two gpus have
-not been tested yet; see `notes/LOG.md`.
+For GRPO batches use one full engine per gpu instead. What it gains and
+where it loses is in `notes/LOG.md`.
 
 ## Another training stack
 
