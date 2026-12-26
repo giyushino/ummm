@@ -140,6 +140,31 @@ def test_same_text():
             assert events[-2]["choices"][0]["finish_reason"] == "length"
 
 
+def test_chat_stream():
+    """LLM.chat_stream: the pieces are chat's text, and leaving early frees the engine."""
+    llm = LLM(engine(tiny(), max_len=128), TOK, chat=TemplateChat(TOK, TEMPLATE, {}), name="tiny")
+    turn = [{"role": "user", "content": "hi"}]
+    for seed in range(4):
+        options = {"max_new_tokens": 40, "temperature": 1.0, "seed": seed}
+        whole = llm.chat(turn, **options)
+        pieces = list(llm.chat_stream(turn, **options))
+        assert "".join(pieces) == whole and len(pieces) > 1, (whole, pieces)
+        stats = llm.stream_stats
+        assert stats.tokens == 40 and 0 < stats.ttft < stats.seconds and stats.tps > 0, stats
+        stop = whole[len(whole) // 2 :][:2]
+        assert "".join(llm.chat_stream(turn, stop=stop, **options)) == llm.chat(turn, stop=stop, **options)
+        assert not llm.engine.busy, "a stop string must cancel the rest"
+        # a stop token is not text
+        llm.stop_ids = (TOK.encode(whole).ids[-1],)
+        assert "".join(llm.chat_stream(turn, **options)) == llm.chat(turn, **options)
+        llm.stop_ids = ()
+        early = llm.chat_stream(turn, **options)
+        next(early)
+        early.close()
+        assert not llm.engine.busy and llm.engine.on_token is None
+        assert llm.chat(turn, **options) == whole
+
+
 def test_chat():
     with serving() as (llm, server):
         body = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],

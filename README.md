@@ -36,6 +36,8 @@ import ummm
 llm = ummm.load("Qwen/Qwen3-0.6B")
 print(llm.generate("The capital of France is"))
 print(llm.chat([{"role": "user", "content": "hi"}]))
+for piece in llm.chat_stream([{"role": "user", "content": "hi"}]):
+    print(piece, end="", flush=True)
 ```
 
 ```
@@ -43,6 +45,9 @@ ummm chat --model Qwen/Qwen3-0.6B
 ummm generate --model Qwen/Qwen3-0.6B --prompts prompts.jsonl --out out.jsonl --compile
 ummm generate --config run.json --step 5000 "Once upon a time"     # a torchure checkpoint
 ```
+
+`ummm chat` streams its answers and shows the time to first token and tokens per second of
+each. On a gpu it compiles before the first prompt; `--eager` skips that.
 
 Settings come from the model's repo, and the number of parallel sequences from
 free memory.

@@ -80,9 +80,29 @@ def generate(args) -> None:
             print(f"{out}\n")
 
 
-def chat(args) -> None:
+def _speed(stats) -> str:
+    if stats.ttft is None:
+        return "[no tokens]"
+    tps = "" if stats.tps is None else f", {stats.tps:.1f} tok/s"
+    return f"[ttft {stats.ttft * 1000:.0f} ms{tps}, {stats.tokens} tokens]"
+
+
+def _load_compiled(args):
+    """compiled before the first request on a gpu, unless --eager."""
+    import torch
+
+    cuda = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda"
+    args.compile = cuda and not args.eager
     llm = _load(args)
-    print("type a message; /reset starts over, ctrl-d quits")
+    if args.compile:
+        print("compiling the decode step ...", flush=True)
+        print(f"compiled in {llm.engine.warmup():.0f} s")
+    return llm
+
+
+def chat(args) -> None:
+    llm = _load_compiled(args)
+    print("type a message; /reset starts over, ctrl-c stops an answer, ctrl-d quits")
     system = [{"role": "system", "content": args.system}] if args.system else []
     history = list(system)
     while True:
@@ -95,27 +115,25 @@ def chat(args) -> None:
             history = list(system)
         elif text:
             history.append({"role": "user", "content": text})
+            answer = ""
             try:
-                answer = llm.chat(history, **_sampling(args))
+                for piece in llm.chat_stream(history, **_sampling(args)):
+                    answer += piece
+                    print(piece, end="", flush=True)
+            except KeyboardInterrupt:   # enough: what was said stays in the conversation
+                pass
             except ValueError as exc:   # too long, a control token: the session goes on
                 history.pop()
                 print(exc)
                 continue
             history.append({"role": "assistant", "content": answer})
-            print(answer)
+            print(f"\n{_speed(llm.stream_stats)}")
 
 
 def serve(args) -> None:
-    import torch
-
     from ummm.server import serve as run
 
-    cuda = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda"
-    args.compile = cuda and not args.eager
-    llm = _load(args)
-    if args.compile:
-        print("compiling the decode step ...", flush=True)
-        print(f"compiled in {llm.engine.warmup():.0f} s")
+    llm = _load_compiled(args)
     run(llm, args.host, args.port, api_key=args.api_key)
 
 
@@ -145,6 +163,9 @@ def main(argv: list[str] | None = None) -> None:
     common.add_argument("--speculate", type=int, default=None, metavar="K",
                         help="guess K tokens ahead (try 8) where the answer repeats the prompt, "
                              "as in editing code: for one or a few users")
+    eager = argparse.ArgumentParser(add_help=False)
+    eager.add_argument("--eager", action="store_true",
+                       help="don't compile: starts at once, runs slower")
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("generate", parents=[common], help="complete prompts")
     sub.add_argument("prompt", nargs="?")
@@ -152,15 +173,14 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_argument("--out", metavar="FILE", help="write {prompt, completions} json lines here")
     sub.add_argument("--n", type=int, default=1, help="samples per prompt")
     sub.set_defaults(run=generate)
-    sub = commands.add_parser("chat", parents=[common], help="talk to a model")
+    sub = commands.add_parser("chat", parents=[common, eager], help="talk to a model")
     sub.add_argument("--system", default=None)
     sub.set_defaults(run=chat)
-    sub = commands.add_parser("serve", parents=[common], help="an openai-compatible http server")
+    sub = commands.add_parser("serve", parents=[common, eager], help="an openai-compatible http server")
     sub.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to be reachable from outside")
     sub.add_argument("--port", type=int, default=8000)
     sub.add_argument("--api-key", default=os.environ.get("UMMM_API_KEY"),
                      help="ask clients for this key; default: $UMMM_API_KEY")
-    sub.add_argument("--eager", action="store_true", help="don't compile: starts at once, runs slower")
     sub.add_argument("--prefix-cache", action="store_true",
                      help="don't compute again what a prompt shares with earlier ones: for chats and "
                           "long system prompts")

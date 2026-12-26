@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ummm.request import Request, SamplingParams
-from ummm.text import LLM
+from ummm.text import LLM, TextStream
 
 MAX_BODY = 64 * 2**20
 MAX_SAMPLES = 256       # `n` of one request
@@ -164,60 +164,6 @@ class Worker:
             for call in self.calls.values():
                 if call.burst and now - call.sent >= wait:
                     self._send(call, now)
-
-
-class TextStream:
-    """
-    the text of one sample, a few tokens at a time. characters can span tokens, and
-    some decoders drop the space of whatever comes first, so a piece is the
-    difference between two decodings of the last few tokens.
-    """
-
-    def __init__(self, tokenizer, prompt: list[int], stops: list[str]):
-        self.tokenizer, self.stops = tokenizer, stops
-        self.ids = list(prompt[-8:])
-        self.base = 0                   # the window decoded starts here,
-        self.read = len(self.ids)       # and up to here its text is out
-        self.held = ""                  # may be the start of a stop string
-        self.stopped = False
-        self.waits = 0                  # tokens since one ended inside a character
-
-    def _piece(self, last: bool) -> str:
-        head = self.tokenizer.decode(self.ids[self.base : self.read])
-        full = self.tokenizer.decode(self.ids[self.base :])
-        if last:
-            full = full.rstrip("\ufffd")    # half a character, cut by the token limit
-        elif full.endswith("\ufffd") and self.waits < 8:
-            self.waits += 1
-            return ""
-        self.waits = 0
-        self.base, self.read = self.read, len(self.ids)
-        return full[len(head):]
-
-    def push(self, *tokens: int) -> str:
-        """the text depends on the tokens alone, not on how they are split into pushes."""
-        if len(tokens) > 1:
-            text = self.tokenizer.decode([*self.ids[self.base :], *tokens])
-            if "\ufffd" in text:        # broken characters: how long to wait is counted in tokens
-                return "".join([self.push(t) for t in tokens])
-        self.ids += tokens
-        return self._out(self._piece(False), False)
-
-    def finish(self) -> str:
-        return "" if self.stopped else self._out(self._piece(True), True)
-
-    def _out(self, piece: str, last: bool) -> str:
-        if self.stopped:
-            return ""
-        text = self.held + piece
-        at = min((i for s in self.stops if (i := text.find(s)) >= 0), default=-1)
-        if at >= 0:
-            self.stopped, self.held = True, ""
-            return text[:at]
-        keep = 0 if last else max(
-            (n for s in self.stops for n in range(1, len(s)) if text.endswith(s[:n])), default=0)
-        self.held = text[len(text) - keep:]
-        return text[: len(text) - keep]
 
 
 def _number(body: dict, name: str, default, kind=float):

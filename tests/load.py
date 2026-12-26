@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import io
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -237,6 +238,18 @@ def test_checkpoint_and_cli():
         assert rows[3]["prompt"][0]["content"] == "hi"
         assert all(len(r["completions"]) == 2 for r in rows)
         print("ok  cli: text and conversations from one file")
+
+        shown, stdin = io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO("hi\n<|im_end|>\n/reset\nyo\n")
+        try:
+            with contextlib.redirect_stdout(shown):
+                cli(["chat", "--model", repo, "--max-new-tokens", "4", "--max-slots", "1",
+                     "--max-len", "128", "--device", "cpu"])
+        finally:
+            sys.stdin = stdin
+        assert shown.getvalue().count("[ttft ") == 2, shown.getvalue()
+        assert "control token" in shown.getvalue(), shown.getvalue()
+        print("ok  cli: chat")
 
 
 def test_repo(repo: str):
