@@ -49,6 +49,12 @@ def test_detects_a_changed_weight():
         model.blocks[1].gqa.v_proj.weight.mul_(1.01)
     report = compare(got, score(model, got))
     assert report["max_abs"] > 1e-3, report
+    # compare must not touch the global rng
+    torch.manual_seed(7)
+    want = torch.rand(1).item()
+    torch.manual_seed(7)
+    compare(got, score(model, got))
+    assert torch.rand(1).item() == want
 
 
 if __name__ == "__main__":

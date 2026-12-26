@@ -10,6 +10,7 @@ client asks for that would change the answer and isn't supported is an error,
 never ignored.
 """
 
+import contextlib
 import contextvars
 import hmac
 import json
@@ -131,6 +132,9 @@ class Worker:
             self.calls[call.index] = call
 
     def _loop(self) -> None:
+        if getattr(getattr(self.engine, "device", None), "type", None) == "cuda":
+            import torch
+            torch.cuda.set_device(self.engine.device)
         left: dict[int, int] = {}       # samples to come
         while True:
             # wait only when there is nothing to run
@@ -164,6 +168,11 @@ class Worker:
             for call in self.calls.values():
                 if call.burst and now - call.sent >= wait:
                     self._send(call, now)
+
+
+def _neutral(value, allowed) -> bool:
+    """True if value equals one of the neutral values (without treating bool as int)."""
+    return any(isinstance(value, bool) == isinstance(a, bool) and value == a for a in allowed)
 
 
 def _number(body: dict, name: str, default, kind=float):
@@ -205,7 +214,7 @@ class App:
 
     def parse(self, body: dict, chat: bool) -> tuple[Request, list[str]]:
         for name, neutral in UNSUPPORTED.items():
-            if name in body and body[name] not in neutral:
+            if name in body and not _neutral(body[name], neutral):
                 raise BadRequest(f"{name} is not supported")
         llm, limit = self.llm, self.llm.engine.max_len
         if chat:
@@ -293,7 +302,7 @@ class App:
                     stream = streams[sample]
                     text = stream.push(*(t for t in tokens if t not in r.stop_ids))
                     if reasons:
-                        text += stream.finish()
+                        text += stream.finish(cut=reasons[0] == "length")
                     if stream.stopped or reasons:
                         open_.remove(sample)
                         yield sample, text, "stop" if stream.stopped else reasons[0]
@@ -361,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(411, "a Content-Length is needed")
         if not 0 <= size <= MAX_BODY:
             return self._error(413, f"the body may have {MAX_BODY} bytes")
-        started = False
+        self._sse_started = False
         try:
             try:
                 body = json.loads(self.rfile.read(size))
@@ -369,19 +378,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest(f"the body is not json: {error}") from None
             if not isinstance(body, dict):
                 raise BadRequest("the body must be a json object")
+            stream_options = body.get("stream_options")
+            if stream_options is not None and not isinstance(stream_options, dict):
+                raise BadRequest("stream_options must be an object")
             chat = path == "/v1/chat/completions"
             request, stops = self.app.parse(body, chat)
             call = self.app.worker.submit(request)
-            pieces = self.app.pieces(call, stops, self._connected)
             head = {"id": f"{'chatcmpl' if chat else 'cmpl'}-{uuid.uuid4().hex}",
                     "created": int(time.time()), "model": self.app.llm.name}
-            if not body.get("stream"):
-                self._json(200, self._whole(head, chat, request, pieces))
-                return
-            first = next(pieces)        # a refused request still gets its status
-            started = True
-            usage = bool((body.get("stream_options") or {}).get("include_usage"))
-            self._stream(head, chat, request, first, pieces, usage)
+            with contextlib.closing(self.app.pieces(call, stops, self._connected)) as pieces:
+                if not body.get("stream"):
+                    self._json(200, self._whole(head, chat, request, pieces))
+                    return
+                first = next(pieces)        # a refused request still gets its status
+                usage = bool((stream_options or {}).get("include_usage"))
+                self._stream(head, chat, request, first, pieces, usage)
         except (BrokenPipeError, ConnectionResetError, StopIteration):
             self.close_connection = True        # the client left; `pieces` cancels
         except BadRequest as error:
@@ -390,16 +401,21 @@ class Handler(BaseHTTPRequestHandler):
             self._error(503, str(error))
         except Exception as error:
             message = f"{type(error).__name__}: {error}"
-            if started:
+            if self._sse_started:
                 self._event({"error": {"message": message, "type": "server_error", "code": 500}})
             else:
                 self._error(500, message)
 
     def _connected(self) -> bool:
-        ready, _, _ = select.select([self.connection], [], [], 0)
         try:
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(self.connection, select.POLLIN | select.POLLHUP | select.POLLERR)
+                ready = bool(poller.poll(0))
+            else:
+                ready = bool(select.select([self.connection], [], [], 0)[0])
             return not ready or bool(self.connection.recv(1, socket.MSG_PEEK))
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     @staticmethod
@@ -434,6 +450,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+        self._sse_started = True
         head["object"] = "chat.completion.chunk" if chat else "text_completion"
 
         def choice(i, text, reason, **more):

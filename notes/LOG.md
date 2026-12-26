@@ -2,6 +2,74 @@
 
 Newest first. What was decided and measured, and on what evidence.
 
+## 2026-12-26: samplers and trainers apart (prototype)
+
+`examples/grpo_split.py`: the first ranks only train (fsdp), the rest only sample, at the same time. New weights
+arrive while rollouts run: `engine.refresh_weights(source, live=True)`. Qwen3 4B, 4 H100 NVL, the task of the entry
+below, up to 3,968 new tokens, micro-batches of 12,288 tokens everywhere, one run each, without the first step:
+
+| | rollouts an update | slots a gpu | tok/s, sampled and trained | seconds an update |
+|---|---|---|---|---|
+| shared | 256 | 64 | 12,570 | 44.7 |
+| shared | 512 | 128 | 16,620 | 67.5 |
+| shared | 1,024 | 192 | 18,730 | 124.1 |
+| 2 sample + 2 train | 256 | 192 | **20,550** | 26.0 |
+
+- The trainers still wait 23% of the time: sampling is the limit. A sampler finishes 9,600 tok/s, a gpu trains 13,500.
+- The gain is mostly slots that never run empty. A shared step waits for its longest rollout, which costs more the
+  fewer rollouts it has.
+- Not the same algorithm: rollouts are about 2 updates old, and the loss has no ratio for that. Mean length fell from
+  2,300 to 1,700 in the last steps; not looked into. Steps 1 to 6 alone, before that: 19,700 tok/s.
+- Not run: other divisions of the gpus, more than 4 gpus. The reward starts at 0.98, so nothing about learning.
+
+## 2026-12-25: decode's limit, a memory plan, checkpoints for grpo
+
+- **Decode of 4B is limited by reading the cache.** Qwen3 4B, bf16, paged, recorded, one H100 NVL, ms a step:
+
+  | rows | 128 held | 1,024 | 2,048 | 3,900 |
+  |---|---|---|---|---|
+  | 16 | 5.0 | 5.6 | | 7.7 |
+  | 64 | 5.9 | 8.1 | 10.7 | 15.3 |
+  | 128 | 7.0 | 11.9 | 17.2 | |
+
+  128 rows holding 2,048: 11.5 of 16.7 ms of kernels are attention, which reads 36 GiB: 3.35 TB/s of a nominal
+  3.9. A better kernel has little to win; fewer bytes per token or faster memory would.
+- **`rehearse`** runs an update of the largest shapes with lr 0 before the engine is made, so adamw's state exists
+  and the peak is measured. Predicted 90.7 GiB, seen 90.8 (4B, 16,384 tokens). What can't fit is refused in the
+  first 25 s.
+- **Fragmentation** took 6 to 7 GiB of the update. `expandable_segments` for the whole process fixes that and breaks
+  recording cuda graphs (an internal assert in torch 2.14.1; 28,000 -> 16,000 tok/s sampled). Only around the update
+  both work: 16,384 tokens fit, 45,000 to 47,000 tok/s trained.
+- **`--save`** uses torchure's checkpointer. Stopped and resumed equals never stopped, to the bit (tiny model, gloo
+  on 2 and 3 ranks, nccl on 2). 4B: 45 GB, 9 s of the step, to tmpfs; the first save of a process only.
+- A barrier before each step: two of four ranks had taken every prompt of the first one.
+
+## 2026-12-25: grpo with fsdp on four gpus
+
+First runs on nccl. `refresh_fsdp.py` and `grpo_fsdp.py --gpus` pass on 2 H100 NVL (the first after a fix
+to the test itself). Qwen3 0.6B, 2 gpus, 256 rollouts a step: reward 0.73 -> 0.95 in 8 steps.
+
+Qwen3 4B, 4 gpus, real weights, thinking on, 4-digit products, 512 rollouts a step, up to 3,968 new tokens
+(median 2,100), `--compile --paged --sleep weights --batch-tokens 8192`, 4 steps, seconds:
+
+| rollout | train | refresh | wake | sleep | a step |
+|---|---|---|---|---|---|
+| 39 to 41 | 25 to 32 | 0.15 to 0.5 | 1.3 | 0.2 to 0.3 | 66 to 78 (the first, with 4 s of drift) |
+
+28,000 tok/s sampled and 34,000 to 44,000 trained, all gpus together. Mean drift -0.0004. Not evidence of
+learning: the reward starts at 0.98.
+
+- **Out of memory, three times, all fixed or avoided.** The engine measured free memory before adamw's state
+  existed: `Engine(spare=bytes)`. The state and the refreshed weights landed in pieces of the large blocks that
+  training left: the allocator is emptied before both, and before `wake`. Micro-batches of 16,384 tokens don't fit
+  once the state exists: the default is 8,192.
+- Update alone, 128 made-up rollouts, tok/s of the second of 2 runs, peak GiB: 4,096 tokens 24,000, 37; 8,192
+  40,900, 56; 12,288 42,000, 73; checkpointing with 16,384 37,800, 24. Compiled blocks: +2% and +4%.
+- Sampling alone, one gpu, 128 slots: 7,440 tok/s from a bf16 copy, **4,570 from fp32 weights under autocast**
+  (`share=True`), so share only where memory is short. 256 slots 7,930. Twice the prompts through 128 slots,
+  which fills the tail, 7,630.
+- Padding is under 1% of the update with 512 rollouts, so packing would gain nothing here.
+
 ## 2026-12-25: prefix cache
 
 `Engine(paged=True, prefix_cache=True)`, `ummm serve --prefix-cache`; off by default. **Checked on the cpu only:

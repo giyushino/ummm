@@ -103,7 +103,8 @@ def _check(linear: nn.Linear, small: Int4Linear, device: torch.device) -> None:
     want = x.float() @ plain.T
     if small.bias is not None:
         want = want + small.bias.float()
-    error = float((small(x).float() - want).norm() / want.norm())
+    diff, denom = float((small(x).float() - want).norm()), float(want.norm())
+    error = 0.0 if diff == 0 else diff / denom if denom else float("inf")
     if not error < 0.03:
         raise RuntimeError(f"torch {torch.__version__}'s 4-bit kernel is not what ummm expects "
                            f"(relative error {error:.2g}): load without quantize, and please report it")

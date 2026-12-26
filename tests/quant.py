@@ -58,6 +58,11 @@ def test_engine():
 
 
 def test_refuses():
+    # a zero-initialized linear layer must not trip _check with 0 / 0
+    zeroed = build("qwen3")
+    with torch.no_grad():
+        zeroed.blocks[0].gqa.q_proj.weight.zero_()
+    assert quantize_(zeroed, CPU, torch.float32)
     raises(ValueError, lambda: quantize_(build("kimi"), CPU, torch.float32), "dense models")
     raises(ValueError, lambda: quantize_(build("inkling2"), CPU, torch.float32), "dense models")
     # a kernel that means something else is noticed

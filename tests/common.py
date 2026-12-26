@@ -48,7 +48,7 @@ def build(name: str, seed: int = 0, std: float = 0.08):
 
 def prompts(lengths, seed: int = 1) -> list[list[int]]:
     g = torch.Generator().manual_seed(seed)
-    return [torch.randint(0, VOCAB, (n,), generator=g).tolist() for n in lengths]
+    return [torch.randint(0, VOCAB, (n,), generator=g, device="cpu").tolist() for n in lengths]
 
 
 @torch.no_grad()

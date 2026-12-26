@@ -114,6 +114,11 @@ def test_text_stream():
     assert run("one EN", ["END"]) == ("one EN", False)
     assert run("aab", ["ab"]) == ("a", True)
     assert run("a 終 b", ["zz", "終"]) == ("a ", True)
+    # prompt ending mid-character and empty pushes must not drop text
+    b = TOK.encode("日").ids
+    s = TextStream(TOK, b[:1], [])
+    assert s.push() == ""
+    assert s.push(*b[1:]) + s.finish() == TOK.decode(b[1:])
 
 
 def test_same_text():
@@ -246,6 +251,10 @@ def test_errors():
         refused({"max_tokens": 3}, "prompt")
         refused({**ok, "tools": [{"type": "function"}]}, "tools")
         refused({**ok, "presence_penalty": 0.5}, "presence_penalty")
+        refused({**ok, "presence_penalty": False}, "presence_penalty")
+        refused({**ok, "repetition_penalty": True}, "repetition_penalty")
+        refused({**ok, "logprobs": 0}, "logprobs")
+        refused({**ok, "stream": True, "stream_options": "bad"}, "stream_options")
         refused({**ok, "temperature": "hot"}, "temperature")
         refused({**ok, "temperature": -1}, "temperature")
         refused({**ok, "n": 0}, "n must be")
@@ -261,6 +270,7 @@ def test_errors():
         assert ask(server, "/health")[0] == 200     # needs no key
         assert ask(server, "/v1/models", headers=key)[1]["data"][0]["id"] == "tiny"
         assert ask(server, "/v1/completions", {**ok, "presence_penalty": 0, "user": "me"}, key)[0] == 200
+        assert ask(server, "/v1/completions", {**ok, "presence_penalty": 0.0}, key)[0] == 200
         idle(server)
 
         # an engine that fails answers everyone, and works again afterwards

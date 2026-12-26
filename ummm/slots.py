@@ -256,16 +256,17 @@ class Decode:
 
     def begin(self, length: torch.Tensor, active: torch.Tensor, extent: int | None) -> None:
         """the token about to run goes at position `length` (n,) of its row."""
-        self.position_ids.copy_(length[:, None])
+        pos = torch.where(active, length, 0)
+        self.position_ids.copy_(pos[:, None])
         if self.table is None:
             for mask in self.masks.values():
-                mask.refresh(length)
+                mask.refresh(pos)
         else:
             # a finished slot still runs, but its pages may be someone else's by now
             table = self.table * active[:, None]
-            self.at.copy_(table.gather(1, length[:, None] // BLOCK)[:, 0] * BLOCK + length % BLOCK)
+            self.at.copy_(table.gather(1, pos[:, None] // BLOCK)[:, 0] * BLOCK + pos % BLOCK)
             for mask in self.masks.values():
-                mask.refresh(length, table)
+                mask.refresh(pos, table)
         for visit in self.visits:
             visit.extent = extent
 

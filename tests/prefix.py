@@ -7,12 +7,14 @@ run: python tests/prefix.py [test names]
 
 import random
 
+import torch
 from common import VOCAB, build, prompts, raises, run_all
 from engine import engine, late, mixed_requests, same
 
 from ummm import Engine, Request, SamplingParams
 from ummm.attention import BLOCK
 from ummm.pages import Pages, page_keys
+from ummm.slots import Decode, slot_bytes
 
 
 def paged(model, pages=None, cache=True, **options):
@@ -119,6 +121,38 @@ def test_emptied():
     e.cancel(e._next - 1)
     assert not e.busy and not any(e._pages.holders)
     same(other, ask, e.generate(ask))
+    # a live refresh while requests run must not let those old-weight pages into the cache
+    with torch.no_grad():
+        for p in other.parameters():
+            p.mul_(2.0)
+    e.submit(Request(ask[0].prompt_ids, max_new_tokens=6, sampling=SamplingParams(0)))
+    e.step()
+    e.step()
+    e.refresh_weights(other, live=True)
+    while e.busy:
+        e.step()
+    same(other, ask, e.generate(ask))
+    assert e.stats["cached_tokens"] == 0, "pages from before a live refresh were cached"
+
+
+def test_inactive_paged_mask_and_auto_plan():
+    """an inactive sliding-window slot at a page boundary must still have a valid mask."""
+    model = build("olmo3")
+    e = paged(model, max_slots=4, max_len=256)
+    state = Decode(e.runner.store, 2, flex=False)
+    # row 0 is inactive with a stale length straddling page 0/1 (start > end on page 0)
+    state.begin(torch.tensor([130, 10]), torch.tensor([False, True]), None)
+    assert state.position_ids[0].item() == 0
+    for mask in state.masks.values():
+        at = torch.arange(BLOCK)
+        assert mask.mask_mod(0, 0, 0, at).any(), "inactive row had an all-False mask"
+    # _plan_pages with max_slots="auto" clamps slots instead of failing when smaller fits
+    plan = model.decode_plan()
+    page = slot_bytes(plan, BLOCK, e.dtype)
+    vocab, beside = 151_936, 151_936 * 16 + 128 * 8
+    e2 = paged(model, max_slots=4, max_len=128)
+    slots, pages = e2._plan_pages(plan, "auto", 4 * page + 2 * beside, vocab, verbose=False)
+    assert slots == 2 and pages >= 4, (slots, pages)
 
 
 def test_refuses():

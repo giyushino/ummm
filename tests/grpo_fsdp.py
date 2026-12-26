@@ -7,7 +7,9 @@ run (gloo/cpu, 2 and 3 ranks): python tests/grpo_fsdp.py
 """
 
 import argparse
+import shutil
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -90,9 +92,31 @@ def check_learns(device) -> None:
     assert last > first + 0.2, (first, last)
 
 
+def check_resume(device) -> None:
+    """stopped after 3 steps and started again from the files: the run that wasn't stopped."""
+    def run(steps, path):
+        model = tiny_model().to(device)
+        fsdp = shard(model)
+        history = train(model, LowTokens(64), steps=steps, lr=3e-3, max_new_tokens=8, max_len=32, log=None,
+                        fsdp=fsdp, sleep="weights", verbose=False, save=path, save_every=2)
+        return history, dict(fsdp.full_params())
+
+    path = [tempfile.mkdtemp() if dist.get_rank() == 0 else None]
+    dist.broadcast_object_list(path)
+    want, weights = run(6, None)
+    assert run(3, path[0])[0] == want[:3]
+    got, resumed = run(6, path[0])
+    assert got == want, (got, want)
+    for name, p in weights.items():
+        assert torch.equal(p, resumed[name]), name
+    dist.barrier()
+    if dist.get_rank() == 0:
+        shutil.rmtree(path[0])
+
+
 def worker(device) -> None:
     check_shares()
-    for check in (check_update, check_collect, check_learns):
+    for check in (check_update, check_collect, check_learns, check_resume):
         check(device)
         if dist.get_rank() == 0:
             print(f"ok  {check.__name__[6:]} on {dist.get_world_size()} ranks", flush=True)

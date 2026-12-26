@@ -101,9 +101,10 @@ def compare(rollouts: Sequence, scored: Sequence[Sequence[float]]) -> dict[str, 
     if not len(delta):
         raise ValueError("no tokens to compare")
     size = delta.abs()
+    sample = size if len(size) <= 1_000_000 else size[
+        torch.randperm(len(size), generator=torch.Generator().manual_seed(0))[:1_000_000]]
     p50, p99, p999 = torch.quantile(
-        size[torch.randperm(len(size))[:1_000_000]],      # quantile's input limit
-        torch.tensor([0.5, 0.99, 0.999], dtype=torch.float64)).tolist()
+        sample, torch.tensor([0.5, 0.99, 0.999], dtype=torch.float64)).tolist()
     return {
         "tokens": len(delta), "mean_abs": size.mean().item(), "max_abs": size.max().item(),
         "mean": delta.mean().item(), "max_ratio": math.exp(min(delta.max().item(), 700)),

@@ -35,6 +35,8 @@ class Handoff:
         must already wait for whatever computes these tensors.
         """
         device, source = torch.device(device), self.logits.device
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         if source == device:
             return self
         if source.type != "cuda" or device.type != "cuda":

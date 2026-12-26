@@ -69,11 +69,19 @@ class TextStream:
             self.waits += 1
             return ""
         self.waits = 0
+        if full.startswith(head):
+            piece = full[len(head):]
+        else:
+            piece = self.tokenizer.decode(self.ids[self.read :])
+            if last and cut:
+                piece = piece.rstrip("\ufffd")
         self.base, self.read = self.read, len(self.ids)
-        return full[len(head):]
+        return piece
 
     def push(self, *tokens: int) -> str:
         """the text depends on the tokens alone, not on how they are split into pushes."""
+        if not tokens:
+            return ""
         if len(tokens) > 1:
             text = self.tokenizer.decode([*self.ids[self.base :], *tokens])
             if "\ufffd" in text:        # broken characters: how long to wait is counted in tokens

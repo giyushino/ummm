@@ -12,6 +12,8 @@ free, and keeps a score of how often they were right; the engine takes wide
 steps only while the score is high.
 """
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn.functional as F
 
@@ -62,8 +64,9 @@ class _Wide:
         self.visits = [_Visit(self, plan, data)
                        for plan, data in zip(store.plan, store.data, strict=True)]
 
-    def begin(self, length: torch.Tensor) -> None:
-        self.position_ids.copy_(length[:, None] + self.offsets)
+    def begin(self, length: torch.Tensor, active: torch.Tensor) -> None:
+        pos = torch.where(active, length, 0)
+        self.position_ids.copy_(pos[:, None] + self.offsets)
         back = self.position_ids[:, :, None] - self.keys
         for window, mask in self.masks.items():
             seen = back >= 0 if window is None else (back >= 0) & (back < window)
@@ -158,7 +161,7 @@ class Speculator:
         if state is None:
             state = self.states[n, extent] = _Wide(r.store, n, self.width, extent, r.device)
         self.guessed[:n] = self._guess(n, self.guesses)
-        state.begin(r.length[:n])
+        state.begin(r.length[:n], r.active[:n])
         ids = torch.cat([r.pending[:n, None], self.guessed[:n]], 1)
         with r._context():
             self.logits[:n].copy_(r._head(r.model(ids, state=state, return_final_hidden=True)))
@@ -236,8 +239,10 @@ class Speculator:
             for extent in reversed(self.extents):
                 self.r._compiled = True
                 try:
-                    for _ in range(3):
-                        self._forward(n, extent)
+                    with (nullcontext() if self.r._stream is None
+                          else torch.cuda.stream(self.r._stream)):
+                        for _ in range(3):
+                            self._forward(n, extent)
                 finally:
                     self.r._compiled = False
                 if self.r.graphs:

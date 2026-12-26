@@ -107,9 +107,10 @@ class Disaggregated:
         return self._stream(requests)
 
     def _stream(self, requests: list[Request]) -> Iterator[Rollout]:
-        if self.busy or self._streaming:
-            raise RuntimeError("can't start another generate while requests are running")
-        self._streaming = True
+        with self._changed:
+            if self._left or self._streaming:
+                raise RuntimeError("can't start another generate while requests are running")
+            self._streaming = True
         ids: dict[int, int] = {}
         try:
             for i, request in enumerate(requests):
@@ -120,14 +121,16 @@ class Disaggregated:
         finally:
             for i in ids:
                 self.cancel(i)
-            self._streaming = False
+            with self._changed:
+                self._streaming = False
 
     def submit(self, request: Request) -> int:
         """queue a request; returns the id its rollouts carry as `request`."""
-        self._check(self._next, request)
-        if self._streaming:
-            raise RuntimeError("can't submit while generate or stream is running")
-        return self._submit(request)
+        with self._changed:
+            if self._streaming:
+                raise RuntimeError("can't submit while generate or stream is running")
+            self._check(self._next, request)
+            return self._submit_locked(request)
 
     def step(self, timeout: float | None = 0.05) -> list[Rollout]:
         """
@@ -156,13 +159,18 @@ class Disaggregated:
 
     def refresh_weights(self, source) -> None:
         """new weights for every engine (Engine.refresh_weights)."""
-        if self.busy:
-            raise RuntimeError("can't refresh weights while requests are running")
+        with self._changed:
+            self._raise()
+            if self._left or self._streaming:
+                raise RuntimeError("can't refresh weights while requests are running")
         source = source if hasattr(source, "named_parameters") or hasattr(source, "full_params") \
             else dict(source)       # it is read once per engine
         with self._changed:
+            self._raise()
+            if self._left or self._streaming:
+                raise RuntimeError("can't refresh weights while requests are running")
             # what was cancelled may still be on its way out
-            self._changed.wait_for(lambda: self._error or not self._working())
+            self._changed.wait_for(lambda: self._error or self._closed or not self._working())
             self._raise()
             for e in self._engines:
                 e.refresh_weights(source)
@@ -196,12 +204,15 @@ class Disaggregated:
 
     def _submit(self, request: Request) -> int:
         with self._changed:
-            self._raise()
-            index = self._next
-            self._next += 1
-            self._left[index] = request.n
-            self._queue.append((index, request))
-            self._changed.notify_all()
+            return self._submit_locked(request)
+
+    def _submit_locked(self, request: Request) -> int:
+        self._raise()
+        index = self._next
+        self._next += 1
+        self._left[index] = request.n
+        self._queue.append((index, request))
+        self._changed.notify_all()
         return index
 
     def _take(self, timeout: float | None) -> list[Rollout]:
@@ -305,7 +316,7 @@ class Disaggregated:
         return batch
 
     def _run_decode(self, d: _Decoder) -> None:
-        engine, ids = d.engine, {}      # the engine's id -> ours
+        engine, ids = d.engine, {}      # the engine's id -> [ours, samples left]
         if engine.device.type == 'cuda':
             torch.cuda.set_device(engine.device)
         while True:
@@ -321,17 +332,25 @@ class Disaggregated:
                 d.waiting += sum(h.request.n for _, h in items if h is not None)
             for index, handoff in items:
                 if handoff is not None:
-                    ids[engine.submit(handoff)] = index
+                    ids[engine.submit(handoff)] = [index, handoff.request.n]
                 else:
-                    for e in [e for e, i in ids.items() if i == index]:
+                    for e in [e for e, entry in ids.items() if entry[0] == index]:
                         engine.cancel(e)
+                        del ids[e]
             items = handoff = None      # (or the last prompts' memory stays taken)
             out = engine.step()
             with self._changed:
                 before = d.waiting, d.idle
                 d.waiting, d.running, d.idle = engine.waiting, engine.running, not engine.busy
-                self._out += [replace(r, request=ids[r.request]) for r in out
-                              if ids[r.request] in self._left]
+                for r in out:
+                    entry = ids.get(r.request)
+                    if entry is None:
+                        continue
+                    if entry[0] in self._left:
+                        self._out.append(replace(r, request=entry[0]))
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        del ids[r.request]
                 if d.idle:
                     ids.clear()
                 if out or (d.waiting, d.idle) != before:

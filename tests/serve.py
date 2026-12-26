@@ -181,6 +181,11 @@ def test_disaggregated_failure():
     raises(RuntimeError, lambda: d.step(timeout=None), "failed")
     raises(RuntimeError, lambda: d.submit(Request([1, 2], max_new_tokens=4)), "failed")
     d.close()
+    raises(RuntimeError, lambda: d.refresh_weights(model), "failed")
+    # refresh_weights on a closed Disaggregated raises instead of hanging
+    d2 = Disaggregated([engine(model)], [engine(model)])
+    d2.close()
+    raises(RuntimeError, lambda: d2.refresh_weights(model), "closed")
 
 
 def test_scheduler_pages():

@@ -295,6 +295,7 @@ def check_sleep(name: str):
     raises(RuntimeError, lambda: e.generate(requests), "refresh_weights")
     raises(RuntimeError, e.wake, "refresh_weights")
     raises(ValueError, lambda: e.refresh_weights({}), "no weights")
+    assert not any(p.untyped_storage().nbytes() for p in e.model.parameters()), "failed refresh leaked storages"
     raises(RuntimeError, e.wake, "refresh_weights")     # a failed refresh is none
     e.refresh_weights(other)
     same(other, requests, e.generate(requests))
@@ -306,6 +307,33 @@ def check_sleep(name: str):
 
 for _name in MODELS:
     globals()[f"test_sleep_{_name}"] = functools.partial(check_sleep, _name)
+
+
+def test_live_refresh():
+    """new weights while requests run: the same ones change nothing, others do from then on."""
+    def run(new):
+        e = Engine(build("qwen3"), max_slots=4, max_len=64, dtype=torch.float32, verbose=False)
+        e.submit(Request([1, 2, 3], n=2, max_new_tokens=24, seed=5))
+        out = []
+        for _ in range(8):
+            out += e.step()
+        assert e.busy and not out
+        if new is not None:
+            raises(RuntimeError, lambda: e.refresh_weights(new), "running")
+            e.refresh_weights(new, live=True)
+        while e.busy:
+            out += e.step()
+        assert all(r.weight_version == (new is not None) for r in out)
+        return [r.tokens for r in sorted(out, key=lambda r: r.sample)]
+
+    other = build("qwen3")
+    with torch.no_grad():
+        for p in other.parameters():
+            p.mul_(-1.5)
+    want = run(None)
+    assert run(build("qwen3")) == want
+    changed = run(other)
+    assert changed != want and all(a[:4] == b[:4] for a, b in zip(changed, want, strict=True))
 
 
 def test_sleep_compiled():

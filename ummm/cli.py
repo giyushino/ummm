@@ -91,8 +91,10 @@ def _load_compiled(args):
     """compiled before the first request on a gpu, unless --eager."""
     import torch
 
+    if args.compile and args.eager:
+        raise SystemExit("pass --compile or --eager, not both")
     cuda = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu")).type == "cuda"
-    args.compile = cuda and not args.eager
+    args.compile = args.compile or (cuda and not args.eager)
     llm = _load(args)
     if args.compile:
         print("compiling the decode step ...", flush=True)

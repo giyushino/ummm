@@ -124,6 +124,7 @@ class Engine:
         copy: bool = True,
         share: bool = False,
         device: torch.device | str | None = None,
+        spare: int = 0,
         autocast: bool = False,
         attention: str | None = None,
         compile: bool = False,
@@ -148,6 +149,8 @@ class Engine:
                       ddp, with the trainer's dtype (fp32 weights: autocast=True).
                       don't train while requests are running
         device        where to run; needs copy=True. default: where the model is
+        spare         bytes of the gpu to leave to others, which they have not taken yet:
+                      an optimizer's state, say
         autocast      keep fp32 parameters under bf16 autocast: what ddp and
                       one-gpu training compute, where fsdp computes in pure
                       bf16. match the trainer for the least drift
@@ -244,6 +247,7 @@ class Engine:
         self._guesses, self._hot = speculate or 0, False
         # (a wide step also writes the keys of guesses that turn out wrong)
         self._capacity = max_len + self._guesses
+        self._spare = spare
         self.max_slots, self._page_count = self._plan_memory(plan, max_slots, verbose)
         if prefix_cache:
             self._pages = Pages(self._page_count)
@@ -292,12 +296,12 @@ class Engine:
         free, total = torch.cuda.mem_get_info(self.device)
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
         tokens = PREFILL_TOKENS if auto else max_slots * self.max_len
-        room = max(0, free - _reserve(total, tokens))
+        room = max(0, free - self._spare - _reserve(total, tokens))
         if self.paged:
             return self._plan_pages(plan, max_slots, room, vocab, verbose)
         fits = room // per_slot
         if auto and fits < 1:
-            fits = _few_slots(free, total, per_slot, self.max_len)
+            fits = _few_slots(free - self._spare, total, per_slot, self.max_len)
         if fits < 1:
             raise ValueError(
                 f"no slot fits: one of max_len={self.max_len} takes {per_slot / GIB:.2f} GiB and "
@@ -324,8 +328,10 @@ class Engine:
         full = max(1, (room - page) // (per_slot * page + beside))
         # sequences rarely all reach max_len together
         slots = min(256, 4 * full) if max_slots == "auto" else max_slots
-        if max_slots == "auto" and slots > 8:
-            slots -= slots % 8
+        if max_slots == "auto":
+            slots = min(slots, max(1, (room - least * page) // beside))
+            if slots > 8:
+                slots -= slots % 8
         fits = (room - slots * beside) // page
         if fits < least:
             raise ValueError(
@@ -392,17 +398,24 @@ class Engine:
             raise RuntimeError("the engine gave its weights back in sleep(weights=True): "
                                "refresh_weights first")
         if self._asleep:
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()    # what training left in pieces
             self.runner.allocate()
             self._asleep = False
 
-    def refresh_weights(self, source=None) -> None:
+    def refresh_weights(self, source=None, live: bool = False) -> None:
         """
         take new weights, after an optimizer step: from the live module, from
         the trainer's FSDP object (collective), or from (name, tensor) pairs.
         an engine that shares its weights has them already: this only counts
         the version that rollouts carry.
+
+        live: also while requests run. they go on from the cache the old weights left,
+        and carry the version they end with; each logprob is still the one its token was
+        drawn with.
         """
-        self._idle("refresh weights")
+        if not live:
+            self._idle("refresh weights")
         self._forget_prefixes()
         if self._shared is not None:
             if source is not None and source is not self._shared:
@@ -413,10 +426,19 @@ class Engine:
             raise ValueError("refresh_weights needs a source, unless the engine was made with share=True")
         else:
             if self._weights_gone:
-                for p in self.model.parameters():
-                    p.data.untyped_storage().resize_(p.numel() * p.element_size())
-            refresh(self.model, source, self._param_dtype)
-            self._weights_gone = False      # (still gone if that failed half way)
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()    # or they pin the large blocks training left
+                try:
+                    for p in self.model.parameters():
+                        p.data.untyped_storage().resize_(p.numel() * p.element_size())
+                    refresh(self.model, source, self._param_dtype)
+                except BaseException:
+                    for p in self.model.parameters():
+                        p.data.untyped_storage().resize_(0)
+                    raise
+                self._weights_gone = False
+            else:
+                refresh(self.model, source, self._param_dtype)
         self.weight_version += 1
 
     def _forget_prefixes(self) -> None:
@@ -732,7 +754,7 @@ class Engine:
                 continue
             request = slot.job.request
             out = tokens[row, :count].tolist()
-            if self._pages is not None:
+            if self._pages is not None and slot.job.version == self.weight_version:
                 # (the last token was never an input: it is not in the cache)
                 self._pages.remember(page_keys([*request.prompt_ids, *out[:-1]], BLOCK),
                                      slot.pages, taken[row])
@@ -875,6 +897,7 @@ class Engine:
             for job, slots in batch:
                 self._pages.remember(job.keys, s.live[slots[0]].pages)
         for row, (job, slots) in enumerate(batch):
+            job.version = self.weight_version
             if job.waiting:
                 job.saved = (kept[row] if s.pages is not None else
                              self.runner.store.save(slots[0], job.tokens), logits[row].clone())
@@ -888,7 +911,7 @@ class Engine:
         if s.pages is not None:
             state = s.pages.take(-(-job.tokens // BLOCK))
             self.runner.store.load(h.state, torch.tensor(state, device=self.device))
-        job.saved, job.handoff = (state, h.logits), None
+        job.saved, job.handoff, job.version = (state, h.logits), None, h.weight_version
 
     def _resume(self, job: Job, slots: list[int]) -> None:
         """place more samples of a prompt that is already computed."""

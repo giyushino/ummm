@@ -31,6 +31,7 @@ class Job:
     # (paged: the pages of the prompt instead of a copy)
     saved: tuple[list, torch.Tensor] | None = None
     cancelled: bool = False
+    version: int = -1                                   # weights the prompt was computed with
     keys: list[bytes] = field(default_factory=list)     # (prefix cache) names of its full pages
     cached: list[int] = field(default_factory=list)     # and the pages that were there already
 
