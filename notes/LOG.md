@@ -2,6 +2,24 @@
 
 Newest first. What was decided and measured, and on what evidence.
 
+## 2026-12-25: sleep, and grpo on several gpus
+
+**Cpu and gloo only: the gpus were taken. Nothing here has run on cuda or nccl yet.**
+
+- `Engine.sleep()` frees the cache by resizing its storages to 0, as torchure's fsdp does: the tensors stay
+  the same objects, so nothing recompiles. Cuda graphs hold addresses and are recorded again on `wake`.
+  `sleep(weights=True)` drops the engine's copy of the weights too, until `refresh_weights`.
+  To measure: how long `wake` takes. If too long: fewer batch sizes, then cuda's virtual memory api.
+- `examples/grpo.py` runs under `torchrun` with fsdp. Ranks take prompts from one counter as they have
+  room, all ranks get all rollouts, and the update is split into equally many micro-batches of similar
+  size. With 2 and 3 ranks an update equals one process's (1e-5), and 12 steps of `--tiny` on 2 ranks gave
+  the rewards and gradient norms of 1 rank, to the 4 digits printed.
+- The queue only evens out ranks when `--slots` is below a rank's share of the samples. By default
+  all start at once, and a rank with long rollouts is waited for (`rank_seconds`).
+- Rewards run in 8 threads while others are sampled. That helps those that wait (a sandbox, a judge);
+  python ones still share the interpreter with the engine.
+- On one gpu the example now samples from the trainer's own weights (`share=True`).
+
 ## 2026-12-25: review: handoff race, short prompts, topk
 
 - **A handoff between two gpus could be overwritten while it was copied.** The packed path did not

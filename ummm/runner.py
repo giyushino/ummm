@@ -229,6 +229,37 @@ class Runner:
             self.speculator.graphs.clear()
         self.warm = False
 
+    # giving the cache's memory away
+
+    def _storages(self) -> list[torch.UntypedStorage]:
+        return [t.untyped_storage() for data in self.store.data for tensors in data.values()
+                for t in tensors]
+
+    def free(self) -> None:
+        """
+        the cache's memory, not its tensors: views of them and compiled code stay
+        good. recorded graphs don't, they hold addresses.
+        """
+        self.forget()
+        self._cache_bytes = [s.nbytes() for s in self._storages()]
+        for storage in self._storages():
+            storage.resize_(0)
+
+    @torch.no_grad()
+    def allocate(self) -> None:
+        """undo `free`, with an empty cache. if memory runs out, nothing is taken."""
+        try:
+            for storage, size in zip(self._storages(), self._cache_bytes, strict=True):
+                storage.resize_(size)
+        except BaseException:
+            for storage in self._storages():
+                storage.resize_(0)
+            raise
+        for data in self.store.data:
+            for tensors in data.values():
+                for t in tensors:
+                    t.zero_()       # (see SlotStore: never nan)
+
     # moving slots
 
     @torch.no_grad()

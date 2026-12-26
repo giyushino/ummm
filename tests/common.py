@@ -1,9 +1,14 @@
 """tiny fp32 cpu models and the slow, obviously correct answer to compare with."""
 
+import os
+import socket
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 import torchure
 from torchure.models.builder import build_model
@@ -64,6 +69,34 @@ def reference(model, request, index: int, stop_ids=()) -> tuple[list[int], list[
         if tokens[-1] in stops or len(tokens) == request.limits[index]:
             return tokens, logprobs
         logits = state.run(model, token[:, None])[:, -1]
+
+
+def _rank(rank: int, world_size: int, port: int, fn, cuda: bool) -> None:
+    torch.set_num_threads(1)
+    if cuda:
+        torch.cuda.set_device(rank)
+    dist.init_process_group("nccl" if cuda else "gloo", init_method=f"tcp://127.0.0.1:{port}",
+                            rank=rank, world_size=world_size, timeout=timedelta(seconds=120))
+    fn(torch.device("cuda", rank) if cuda else torch.device("cpu"))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def on_ranks(fn, gpus: str | None = None) -> None:
+    """fn(device) on 2 and 3 cpu ranks with gloo, or on `gpus` ("0,1") with nccl. refuses busy ones."""
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    if gpus:
+        sys.path.insert(0, str(Path(__file__).parent.parent / "bench"))
+        from machine import gpus as found
+        busy = [g["index"] for g in found() if g["index"] in gpus.split(",") and g["memory_mib"] > 500]
+        if busy:
+            raise SystemExit(f"gpus {busy} are in use; not starting")
+        os.environ["CUDA_VISIBLE_DEVICES"] = gpus
+    for world_size in (len(gpus.split(",")),) if gpus else (2, 3):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        mp.spawn(_rank, (world_size, port, fn, bool(gpus)), nprocs=world_size)
 
 
 def raises(kind, fn, *words) -> None:

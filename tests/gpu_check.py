@@ -142,6 +142,7 @@ def check(name: str) -> dict:
         p = paged(model, pages)
         assert tokens(run(p, True)) == tokens(got), f"{pages} pages: not the same tokens"
         assert bool(p.stats["parked"]) == (pages == 10), p.stats
+        check_sleep(p, work, tokens(got))
         del p
     # prompts computed by a second engine, into rows and into pages
     first = Engine(model, max_slots=4, max_len=320, dtype=torch.float32, verbose=False,
@@ -159,6 +160,7 @@ def check(name: str) -> dict:
     assert tokens(e.generate(work)) != tokens(got)
     e.refresh_weights(old)
     assert tokens(e.generate(work)) == tokens(got)
+    check_sleep(e, work, tokens(got))
     # (the next engine records while this one waits for the garbage collector:
     # its graphs must not use anything that goes away with this one)
     del e
@@ -185,6 +187,22 @@ def check(name: str) -> dict:
         print(f"      {kind:20s}" + "  ".join(f"{k} {v:.1e}" for k, v in d.items()
                                              if isinstance(v, float)))
     return out
+
+
+def check_sleep(e: Engine, work: list[Request], want: list[list[int]]) -> None:
+    """the cache's memory is really given back, and new graphs give the same tokens."""
+    from torch._dynamo.utils import counters
+
+    graphs, before = counters["stats"]["unique_graphs"], torch.cuda.memory_allocated()
+    size = sum(s.nbytes() for s in e.runner._storages())
+    e.sleep()
+    assert before - torch.cuda.memory_allocated() >= size, "memory is still held"
+    # someone else's data where the cache was: nothing may write there
+    other = torch.full((size // 4,), 7.0, device="cuda")
+    e.wake()
+    assert [r.tokens for r in e.generate(work)] == want, "not the same tokens after sleep"
+    assert (other == 7).all(), "wrote into memory it had given back"
+    assert counters["stats"]["unique_graphs"] == graphs, "recompiled after sleep"
 
 
 def check_device() -> None:

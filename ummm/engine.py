@@ -246,6 +246,8 @@ class Engine:
         )
         self._compile = compile
         self._warmup_seconds = 0.0
+        self._asleep = False
+        self._own_weights, self._weights_gone = copy and not share, False
         # torchure compiles parts of kimi's and inkling2's prefill for each shape
         # it meets, so give them few
         self._fixed_prefill = cuda and not dense
@@ -333,11 +335,50 @@ class Engine:
     def warmup(self) -> float:
         """compile and record now instead of in the first generate; returns seconds."""
         self._idle("warm up")
+        self._rouse()
         self._follow()
         if self._compile and not self.runner.warm:
             with self._on_device():
                 self._warmup_seconds = self.runner.warmup()
         return self._warmup_seconds
+
+    def sleep(self, weights: bool = False) -> None:
+        """
+        give the cache's memory back, for training between two batches of rollouts.
+        `wake`, or the next request, takes it again and records the cuda graphs anew.
+
+        weights: give the engine's copy of the weights back too. they are not saved:
+        `refresh_weights` has to bring new ones before anything runs.
+        """
+        self._idle("sleep")
+        if weights and not self._own_weights:
+            raise ValueError("these weights are not the engine's own copy, so it can't drop them")
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        if not self._asleep:
+            self.runner.free()
+            self._asleep = True
+        if weights:
+            self._weights_gone = True
+            for p in self.model.parameters():
+                p.data.untyped_storage().resize_(0)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def wake(self) -> float:
+        """after `sleep`: ready to generate again; returns seconds. free the memory first."""
+        self._idle("wake")
+        began = time.perf_counter()
+        self.warmup()
+        return time.perf_counter() - began
+
+    def _rouse(self) -> None:
+        if self._weights_gone:
+            raise RuntimeError("the engine gave its weights back in sleep(weights=True): "
+                               "refresh_weights first")
+        if self._asleep:
+            self.runner.allocate()
+            self._asleep = False
 
     def refresh_weights(self, source=None) -> None:
         """
@@ -355,7 +396,11 @@ class Engine:
         elif source is None:
             raise ValueError("refresh_weights needs a source, unless the engine was made with share=True")
         else:
+            if self._weights_gone:
+                for p in self.model.parameters():
+                    p.data.untyped_storage().resize_(p.numel() * p.element_size())
             refresh(self.model, source, self._param_dtype)
+            self._weights_gone = False      # (still gone if that failed half way)
         self.weight_version += 1
 
     def _follow(self) -> None:
@@ -480,6 +525,7 @@ class Engine:
         for i, request in enumerate(requests):
             self._check(i, request, prompt_only=True)
         self._idle("prefill for another engine")
+        self._rouse()
         self._follow()
         out: dict[int, Handoff] = {}
         order = [(i, r) for i, r in enumerate(requests)]

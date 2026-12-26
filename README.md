@@ -84,7 +84,7 @@ for step in range(steps):
     engine.refresh_weights(model)   # or the FSDP object, or (name, tensor) pairs
 ```
 
-`examples/grpo.py` is a complete loop. Things worth knowing:
+`examples/grpo.py` is a complete loop, on one gpu or with FSDP on several (`torchrun`). Things worth knowing:
 
 - **`logprobs` is the unfiltered `log_softmax(logits / temperature)`.** With top-k
   or top-p that is not the probability a token was drawn with, so RL should check
@@ -104,6 +104,10 @@ for step in range(steps):
   in the batch, up to rounding in the logits.
 - **`paged=True` fits more sequences** by giving them cache memory as they grow. Use it when
   most rollouts end well before `max_new_tokens`: +31% on a GRPO-shaped batch for OLMo 3 7B.
+- **`engine.sleep()` gives the cache's memory to training**, and `engine.wake()` (or the next
+  `generate`) takes it back. The weights can be refreshed in between; `sleep(weights=True)` drops
+  the engine's copy of them too, until the next refresh. With `compile=True` waking records the
+  cuda graphs again.
 - `compile=True` spends its time in the first `generate`, or in `engine.warmup()`: up to 40 s for
   256 slots the first time, about 10 s after that. Fewer `max_slots` take less.
 - With FSDP, every rank builds an engine and samples its own prompts, and

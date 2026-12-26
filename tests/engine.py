@@ -267,6 +267,59 @@ def check_compiled(name: str, attention: str):
     assert counters["stats"]["unique_graphs"] == graphs, "recompiled after warmup"
 
 
+def check_sleep(name: str):
+    """the cache's memory goes and comes back; the weights can change in between."""
+    model, other, requests = build(name), build(name, seed=5), mixed_requests()
+    e = engine(model)
+    same(model, requests, e.generate(requests))
+    held = [s.nbytes() for s in e.runner._storages()]
+    assert all(held)
+    e.sleep()
+    e.sleep()
+    assert not any(s.nbytes() for s in e.runner._storages())
+    e.refresh_weights(other)
+    e.wake()
+    assert [s.nbytes() for s in e.runner._storages()] == held
+    same(other, requests, e.generate(requests))
+    e.sleep()
+    same(other, requests, e.generate(requests))     # wakes by itself
+    e.sleep()
+    assert len(e.prefill(requests[:2])) == 2
+    e.submit(requests[0])
+    raises(RuntimeError, e.sleep, "running")
+
+    e = engine(model)
+    e.sleep()
+    e.sleep(weights=True)
+    assert not any(p.untyped_storage().nbytes() for p in e.model.parameters())
+    raises(RuntimeError, lambda: e.generate(requests), "refresh_weights")
+    raises(RuntimeError, e.wake, "refresh_weights")
+    raises(ValueError, lambda: e.refresh_weights({}), "no weights")
+    raises(RuntimeError, e.wake, "refresh_weights")     # a failed refresh is none
+    e.refresh_weights(other)
+    same(other, requests, e.generate(requests))
+    for borrowed in (engine(model, share=True), engine(model, copy=False)):
+        raises(ValueError, lambda b=borrowed: b.sleep(weights=True), "own copy")
+        borrowed.sleep()
+        same(model, requests, borrowed.generate(requests))
+
+
+for _name in MODELS:
+    globals()[f"test_sleep_{_name}"] = functools.partial(check_sleep, _name)
+
+
+def test_sleep_compiled():
+    from torch._dynamo.utils import counters
+
+    model, requests = build("qwen3"), mixed_requests()
+    e = engine(model, compile=True)
+    same(model, requests, e.generate(requests), tol=2e-4)
+    graphs = counters["stats"]["unique_graphs"]
+    e.sleep()
+    same(model, requests, e.generate(requests), tol=2e-4)
+    assert counters["stats"]["unique_graphs"] == graphs, "recompiled after sleep"
+
+
 def test_prefill_batches():
     """prompts share a prefill unless that is mostly padding; the least width is free."""
     e = engine(build("qwen3"), max_slots=16, max_len=1024)
