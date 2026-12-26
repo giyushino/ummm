@@ -31,10 +31,17 @@ class Job:
     # (paged: the pages of the prompt instead of a copy)
     saved: tuple[list, torch.Tensor] | None = None
     cancelled: bool = False
+    keys: list[bytes] = field(default_factory=list)     # (prefix cache) names of its full pages
+    cached: list[int] = field(default_factory=list)     # and the pages that were there already
 
     @property
     def tokens(self) -> int:
         return len(self.request.prompt_ids)
+
+    @property
+    def past(self) -> int:
+        """tokens that need no prefill."""
+        return len(self.cached) * BLOCK
 
     @property
     def waiting(self) -> int:
@@ -76,9 +83,9 @@ Entry = tuple[int, int, int]
 
 class Scheduler:
     def __init__(self, slots: int, sizes: Sequence[int], max_len: int,
-                 pages: int | None = None, expected_use: float = 0.5):
+                 pages: Pages | None = None, expected_use: float = 0.5):
         self.slots, self.sizes, self.max_len = slots, sizes, max_len
-        self.pages = None if pages is None else Pages(pages)
+        self.pages = pages
         self.expected_use = expected_use
         self.jobs: deque[Job] = deque()
         self.live: dict[int, Live] = {}
@@ -173,7 +180,7 @@ class Scheduler:
 
     def _spare(self) -> int:
         """free pages, less what the live rollouts will likely grow into."""
-        return len(self.pages.free) - sum(
+        return self.pages.available - sum(
             max(0, self._expected(s.job, s.sample, s.held(self.steps)) - len(s.pages))
             for s in self.live.values())
 
@@ -243,7 +250,7 @@ class Scheduler:
             tokens = min(s.held(self.steps + 1), s.job.tokens + s.job.request.limits[s.sample])
             if tokens <= len(s.pages) * BLOCK:
                 continue
-            while not self.pages.free:
+            while not self.pages.available:
                 newest = max(self.live, key=lambda j: self.live[j].age)
                 entries = [e for e in entries if e[0] != newest]
                 out.append((newest, self._free(newest)))

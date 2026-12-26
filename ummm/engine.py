@@ -19,6 +19,7 @@ import torch
 from torchure.models.decode_state import KVSpec
 from ummm.attention import BLOCK
 from ummm.handoff import Handoff
+from ummm.pages import Pages, page_keys
 from ummm.request import Request, Rollout, SamplingParams
 from ummm.runner import MAX_STOPS, Runner
 from ummm.sampler import stream_key
@@ -39,6 +40,7 @@ CPU_IN_FLIGHT = 0       # there is no queue to keep full
 class _Stats:
     output_tokens: int = 0
     prefill_tokens: int = 0
+    cached_tokens: int = 0      # of prompts, that the prefix cache had
     seconds: float = 0.0
     prefill_seconds: float = 0.0
     steps: int = 0
@@ -127,6 +129,7 @@ class Engine:
         compile: bool = False,
         cuda_graphs: bool | None = None,
         paged: bool = False,
+        prefix_cache: bool = False,
         expected_use: float = 0.5,
         speculate: int | None = None,
         verbose: bool = True,
@@ -158,8 +161,13 @@ class Engine:
                       up front, so that more fit: for rollouts that mostly end well
                       before their limit. max_slots may then be more than memory
                       holds at full length; if it runs out, the newest rollouts wait
-                      in cpu memory. needs cuda, compile=True and a model whose only
-                      state is a kv cache
+                      in cpu memory. needs a model whose only state is a kv cache, and on cuda
+                      compile=True (on a cpu it works, slowly: for tests)
+        prefix_cache  (paged) keep what finished requests leave in memory nobody needs,
+                      and don't compute a prompt's beginning again if it is there, in
+                      steps of 128 tokens: for chats, tools and long system prompts.
+                      emptied by `refresh_weights` and `sleep`. what is found depends on
+                      what ran before, so logits can differ in the last bits
         expected_use  (paged) the share of max_new_tokens a rollout is expected to
                       use, for deciding how many to start. 1.0 never runs out
         speculate     guess this many tokens ahead (8 is a good number) while guesses
@@ -221,12 +229,15 @@ class Engine:
         self.max_len = max_len
         self.weight_version = 0
         dense = all(isinstance(s, KVSpec) for visit in plan for s in visit.values())
-        can_page = cuda and attention == "flex" and dense
+        can_page = dense and cuda == (attention == "flex")
         if paged and not can_page:
-            raise ValueError("paged needs cuda, flex attention and a model with only a kv cache")
+            raise ValueError("paged needs a model with only a kv cache, and on cuda flex attention (compile=True)")
         if not 0 <= expected_use <= 1:
             raise ValueError(f"expected_use {expected_use} is not between 0 and 1")
+        if prefix_cache and not paged:
+            raise ValueError("prefix_cache needs paged=True")
         self.paged, self._expected_use = paged, expected_use
+        self._pages: Pages | None = None        # the prefix cache's, from one request to the next
         self._plan = plan
         if speculate is not None and (speculate < 1 or not dense or paged):
             raise ValueError("speculate needs a number from 1, a model with only a kv cache, and paged=False")
@@ -234,6 +245,8 @@ class Engine:
         # (a wide step also writes the keys of guesses that turn out wrong)
         self._capacity = max_len + self._guesses
         self.max_slots, self._page_count = self._plan_memory(plan, max_slots, verbose)
+        if prefix_cache:
+            self._pages = Pages(self._page_count)
         fixed = compile or cuda_graphs
         self.runner = Runner(
             self.model, plan, self.max_slots, self._capacity, self.device, dtype,
@@ -274,7 +287,8 @@ class Engine:
             slots = 16 if auto else max_slots
             if verbose:
                 print(f"ummm: {slots} slots x {self.max_len} tokens, {per_slot * slots / GIB:.2f} GiB")
-            return slots, None
+            per_slot = -(-self.max_len // BLOCK)
+            return slots, (slots + 1) * per_slot + 1 if self.paged else None
         free, total = torch.cuda.mem_get_info(self.device)
         free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
         tokens = PREFILL_TOKENS if auto else max_slots * self.max_len
@@ -356,6 +370,7 @@ class Engine:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         if not self._asleep:
+            self._forget_prefixes()
             self.runner.free()
             self._asleep = True
         if weights:
@@ -388,6 +403,7 @@ class Engine:
         the version that rollouts carry.
         """
         self._idle("refresh weights")
+        self._forget_prefixes()
         if self._shared is not None:
             if source is not None and source is not self._shared:
                 raise ValueError("this engine shares another model's weights: writing new ones "
@@ -402,6 +418,10 @@ class Engine:
             refresh(self.model, source, self._param_dtype)
             self._weights_gone = False      # (still gone if that failed half way)
         self.weight_version += 1
+
+    def _forget_prefixes(self) -> None:
+        if self._pages is not None:
+            self._pages.forget()
 
     def _follow(self) -> None:
         if self._shared is not None and realias(self.model, self._shared):
@@ -490,7 +510,7 @@ class Engine:
         """drop a submitted request: no more rollouts of it are returned."""
         if self._streaming or not self._running:
             return
-        for slots, _ in self._done:
+        for slots, *_ in self._done:
             for s in slots:
                 s.job.cancelled |= s.job.index == request
         if slots := self._scheduler.cancel(request):
@@ -573,12 +593,18 @@ class Engine:
         return torch.cuda.device(self.device) if cuda else contextlib.nullcontext()
 
     def _reset(self) -> None:
-        self._scheduler = Scheduler(self.max_slots, self.runner.sizes, self.max_len,
-                                    self._page_count, self._expected_use)
+        pages = self._pages
+        if pages is not None:
+            pages.release()
+        elif self.paged:
+            pages = Pages(self._page_count)
+        self._scheduler = Scheduler(self.max_slots, self.runner.sizes, self.max_len, pages,
+                                    self._expected_use)
         # (look, which slots were active; for on_token also who had them, and their last tokens)
         self._flags: deque[tuple[int, dict[int, Live], int, _HostCopy]] = deque()
         self._hot = False
-        self._done: deque[tuple[list[Live], _HostCopy]] = deque()
+        # (who finished, their tokens; for the prefix cache also Pages.taken of their pages)
+        self._done: deque[tuple[list[Live], _HostCopy, list[list[int]]]] = deque()
 
     def _begin(self) -> None:
         self.warmup()
@@ -693,10 +719,12 @@ class Engine:
         if slots:
             index, r = torch.tensor(slots, device=self.device), self.runner
             # queued before any later prefill into these slots, so it reads theirs
+            taken = [] if self._pages is None else [
+                [self._pages.taken[p] for p in s.pages] for s in ended]
             self._done.append(
-                (ended, _HostCopy(r.generated[index], r.tokens[index], r.logprobs[index])))
+                (ended, _HostCopy(r.generated[index], r.tokens[index], r.logprobs[index]), taken))
 
-    def _finish(self, slots: list[Live], copy: _HostCopy) -> Iterator[Rollout]:
+    def _finish(self, slots: list[Live], copy: _HostCopy, taken: list[list[int]]) -> Iterator[Rollout]:
         counts, tokens, logprobs = copy.get()
         for row, (slot, count) in enumerate(zip(slots, counts.tolist(), strict=True)):
             self._stats.output_tokens += count
@@ -704,6 +732,10 @@ class Engine:
                 continue
             request = slot.job.request
             out = tokens[row, :count].tolist()
+            if self._pages is not None:
+                # (the last token was never an input: it is not in the cache)
+                self._pages.remember(page_keys([*request.prompt_ids, *out[:-1]], BLOCK),
+                                     slot.pages, taken[row])
             stops = self.stop_ids if request.stop_ids is None else request.stop_ids
             yield Rollout(
                 slot.job.index, slot.sample, list(request.prompt_ids), out,
@@ -744,18 +776,34 @@ class Engine:
                 self._resume(job, slots)
             else:
                 fresh.append((job, slots))
-        for batch, width in self._batches(fresh, lambda item: item[0].tokens):
-            self._prefill(batch, width)
-            self._stats.prefill_tokens += sum(job.tokens for job, _ in batch)
+        if self._pages is not None:
+            for job, _ in fresh:
+                job.keys = page_keys(job.request.prompt_ids, BLOCK)
+                # (one token at least has to be computed, for its logits)
+                job.cached = self._pages.find(job.keys[: (job.tokens - 1) // BLOCK])
+                self._stats.cached_tokens += job.past
+        # apart: a prefill where nothing is cached has the faster attention
+        for some in ([i for i in fresh if not i[0].cached], [i for i in fresh if i[0].cached]):
+            for batch, width in self._batches(some, lambda item: item[0].tokens - item[0].past,
+                                              lambda item: item[0].past):
+                self._prefill(batch, width)
+                self._stats.prefill_tokens += sum(job.tokens - job.past for job, _ in batch)
         self._stats.timers.append(timer())
 
-    def _batches(self, items: list, length) -> Iterator[tuple[list, int]]:
-        """(items that share a prefill, its width): neighbours in length, for less padding."""
+    def _batches(self, items: list, length, past=lambda item: 0) -> Iterator[tuple[list, int]]:
+        """
+        (items that share a prefill, its width): neighbours in length, for less padding.
+        past: tokens of an item that are cached, which its prefill still has to read.
+        """
         items = sorted(items, key=length)
         while items:
             batch = [items.pop()]       # the longest sets the width
             width = self._width(length(batch[0]))
+            most = past(batch[0])
             while items and self._fits_batch(len(batch) + 1, length(items[-1]), length(batch[0])):
+                most = max(most, past(items[-1]))
+                if most and (len(batch) + 1) * (most + width) > PREFILL_TOKENS:
+                    break
                 batch.append(items.pop())
             yield batch, width
 
@@ -774,8 +822,12 @@ class Engine:
         return min(-(-longest // 64) * 64, self.max_len)
 
     def _compute(self, prompts: list[Sequence[int]], width: int, src: torch.Tensor,
-                 dst: torch.Tensor, pages: torch.Tensor | None = None) -> torch.Tensor:
-        """run prompts, row src[i] into slot dst[i]; returns each row's last logits."""
+                 dst: torch.Tensor, pages: torch.Tensor | None = None,
+                 cached: Sequence[list[int]] = ()) -> torch.Tensor:
+        """
+        run prompts, row src[i] into slot dst[i]; returns each row's last logits.
+        cached: the pages of what comes before each prompt here, if any has some.
+        """
         rows = len(prompts)
         padded = 1 << (rows - 1).bit_length() if self._fixed_prefill else rows
         ids = torch.zeros(padded, width, dtype=torch.long)
@@ -783,8 +835,13 @@ class Engine:
         for row, prompt in enumerate(prompts):
             ids[row, : len(prompt)] = torch.as_tensor(prompt)
             count[row] = len(prompt)
+        past = prefix = None
+        if any(cached):
+            most = max(map(len, cached))
+            past = torch.tensor([len(c) * BLOCK for c in cached], device=self.device)
+            prefix = torch.tensor([[*c, *[0] * (most - len(c))] for c in cached], device=self.device)
         logits, biased = self.runner.prefill(
-            ids.to(self.device), count.to(self.device), src, dst, pages)
+            ids.to(self.device), count.to(self.device), src, dst, pages, past, prefix)
         # attention with a bias compiles for each shape it meets: use few
         self._fixed_prefill |= biased and self.device.type == "cuda"
         return logits
@@ -798,10 +855,12 @@ class Engine:
             writes, table = [], []
             for row, (job, slots) in enumerate(batch):
                 full, rest = divmod(job.tokens, BLOCK)
-                prompt = s.pages.take(full + bool(rest and job.waiting))
+                have = len(job.cached)
+                prompt = job.cached + s.pages.take(full + bool(rest and job.waiting) - have)
                 entries, own = s.share_prompt(job, prompt, slots)
                 table += entries
-                writes += [(row, *w) for w in (*enumerate(prompt), *own)]
+                writes += [(row, nth - have, page) for nth, page in (*enumerate(prompt), *own)
+                           if nth >= have]
                 if job.waiting:
                     kept[row] = prompt
                 else:
@@ -809,8 +868,12 @@ class Engine:
             self._map(table)
             pages = torch.tensor(writes, device=self.device).T
         index = torch.tensor(dst, device=self.device)
-        logits = self._compute([job.request.prompt_ids for job, _ in batch], width,
-                               torch.tensor(src, device=self.device), index, pages)
+        logits = self._compute([job.request.prompt_ids[job.past :] for job, _ in batch], width,
+                               torch.tensor(src, device=self.device), index, pages,
+                               [job.cached for job, _ in batch])
+        if self._pages is not None:
+            for job, slots in batch:
+                self._pages.remember(job.keys, s.live[slots[0]].pages)
         for row, (job, slots) in enumerate(batch):
             if job.waiting:
                 job.saved = (kept[row] if s.pages is not None else
@@ -876,6 +939,7 @@ class Engine:
         return {
             "output_tokens": s.output_tokens,
             "prefill_tokens": s.prefill_tokens,
+            "cached_tokens": s.cached_tokens,
             "seconds": s.seconds,
             "prefill_seconds": s.prefill_seconds,
             "output_tokens_per_second": s.output_tokens / s.seconds if s.seconds else 0.0,

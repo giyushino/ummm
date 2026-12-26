@@ -43,6 +43,8 @@ def _load(args):
     options = {"max_slots": args.max_slots, "max_len": args.max_len, "device": args.device,
                "compile": args.compile, "quantize": args.quantize,
                "speculate": args.speculate}
+    if getattr(args, "prefix_cache", False):
+        options |= {"paged": True, "prefix_cache": True}
     if args.model:
         return load(args.model, **options)
     return load_checkpoint(args.config, args.step, **options)
@@ -159,6 +161,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_argument("--api-key", default=os.environ.get("UMMM_API_KEY"),
                      help="ask clients for this key; default: $UMMM_API_KEY")
     sub.add_argument("--eager", action="store_true", help="don't compile: starts at once, runs slower")
+    sub.add_argument("--prefix-cache", action="store_true",
+                     help="don't compute again what a prompt shares with earlier ones: for chats and "
+                          "long system prompts")
     sub.set_defaults(run=serve)
     args = parser.parse_args(argv)
     args.run(args)

@@ -15,6 +15,7 @@ from engine import engine, late, mixed_requests, same
 
 from ummm import Disaggregated, Request
 from ummm.attention import BLOCK
+from ummm.pages import Pages
 from ummm.scheduler import Job, Parked, Scheduler
 
 
@@ -187,7 +188,7 @@ def test_scheduler_pages():
     rng = random.Random(0)
     parked = cancelled = 0
     for pages in (12, 20, 60):
-        s = Scheduler(8, (1, 2, 4, 8), 640, pages)
+        s = Scheduler(8, (1, 2, 4, 8), 640, Pages(pages))
         index = turn = 0
         while s.busy or index < 200:
             turn += 1

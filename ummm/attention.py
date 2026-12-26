@@ -116,15 +116,22 @@ class DecodeMask:
         )
 
 
+def read_pages(pool: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    """a copy of the pages in table (n, m) of a pool (1, heads, tokens, dim): (n, heads, m * BLOCK, dim)."""
+    return pool[0].unflatten(1, (-1, BLOCK))[:, table].transpose(0, 1).flatten(2, 3)
+
+
 class PagedMask:
     """
     DecodeMask for a cache kept in pages (slots.PagedStore): every row reads
     one pool, through its own list of pages. only the first and last page a
     row sees can be partly visible, so the mask compares pages and never looks
     up a key's position, which made the kernel 15 to 30% slower.
+
+    without flex (its cpu kernel can't do this) a step copies the pages out: for tests.
     """
 
-    def __init__(self, n: int, pages: int, per_slot: int, window: int | None, device):
+    def __init__(self, n: int, pages: int, per_slot: int, window: int | None, device, flex: bool):
         def ints(*shape):
             return torch.zeros(*shape, dtype=torch.int32, device=device)
 
@@ -140,7 +147,8 @@ class PagedMask:
             def mask_mod(b, h, q, kv):
                 page, at = kv // BLOCK, kv % BLOCK
                 return ((page != last[b]) | (at <= end[b])) & ((page != first[b]) | (at >= start[b]))
-        self.block_mask = BlockMask.from_kv_blocks(
+        self.mask_mod = mask_mod
+        self.block_mask = None if not flex else BlockMask.from_kv_blocks(
             self.count, self.visible, BLOCK_SIZE=BLOCK, mask_mod=mask_mod,
             seq_lengths=(1, pages * BLOCK), compute_q_blocks=False,
         )
@@ -157,6 +165,16 @@ class PagedMask:
         self.end.copy_(position % BLOCK)
         self.first.copy_(pages[:, 0])
         self.start.copy_(oldest % BLOCK)
+
+    def attend(self, q, k, v, scale=None):
+        """attend_step without flex."""
+        pages, device = self.visible[:, 0, 0].long(), q.device
+        row = torch.arange(len(pages), device=device)[:, None, None]
+        at = pages[:, :, None] * BLOCK + torch.arange(BLOCK, device=device)
+        seen = (self.nth < self.count[:, 0])[:, :, None] & self.mask_mod(row, None, None, at)
+        return F.scaled_dot_product_attention(
+            q, read_pages(k, pages), read_pages(v, pages), attn_mask=seen.flatten(1)[:, None, None],
+            scale=scale, enable_gqa=q.size(1) != k.size(1))
 
 
 def attend_step(q, k, v, mask: DecodeMask, extent: int | None, *,
@@ -193,6 +211,9 @@ def attend_step(q, k, v, mask: DecodeMask, extent: int | None, *,
                     _decode_options(q.size(0) * groups, mask.per_row))
         return out if size == each else out.unflatten(1, (groups, size))[:, :, :each].flatten(1, 2)
 
+    if isinstance(mask, PagedMask):
+        assert rel_logits is None and sink is None
+        return mask.attend(q, k, v, scale)
     if extent is not None:
         k, v = k[:, :, :extent], v[:, :, :extent]
     back = mask.position[:, None] - mask.keys[: k.size(2)]                  # (n, T)

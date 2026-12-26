@@ -133,18 +133,20 @@ class Runner:
 
     @torch.no_grad()
     def prefill(self, ids: torch.Tensor, count: torch.Tensor, src: torch.Tensor,
-                dst: torch.Tensor, pages: torch.Tensor | None = None) -> tuple[torch.Tensor, bool]:
+                dst: torch.Tensor, pages: torch.Tensor | None = None, past: torch.Tensor | None = None,
+                prefix: torch.Tensor | None = None) -> tuple[torch.Tensor, bool]:
         """
         run right-padded prompts ids (P, W) of `count` tokens; row src[i] goes
         to slot dst[i]. returns the logits after each row's last token, and
         whether the model's attention needs fixed shapes (see Prefill.biased).
+        past, prefix: the tokens before ids that are cached already (see Prefill).
         """
-        state = Prefill(self.store, count, ids.size(1), src, dst, pages)
+        state = Prefill(self.store, count, ids.size(1), src, dst, pages, past, prefix)
         with self._context():
             hidden = self.model(ids, state=state, return_final_hidden=True)
             logits = self._head(hidden[torch.arange(len(count), device=self.device), count - 1])
         self.logits[dst] = logits[src].to(self.logits.dtype)
-        self.length[dst] = count[src]
+        self.length[dst] = count[src] if past is None else (past + count)[src]
         return logits, state.biased
 
     @torch.no_grad()

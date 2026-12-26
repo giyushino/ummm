@@ -15,7 +15,14 @@ import torch
 import torch.nn.functional as F
 
 from torchure.models.decode_state import ConvSpec, KVSpec, Plan, RecurrentSpec
-from ummm.attention import BLOCK, DecodeMask, PagedMask, attend_prefill, attend_step
+from ummm.attention import (
+    BLOCK,
+    DecodeMask,
+    PagedMask,
+    attend_prefill,
+    attend_step,
+    read_pages,
+)
 
 
 def _shapes(spec, capacity: int, dtype: torch.dtype) -> list[tuple[tuple[int, ...], torch.dtype]]:
@@ -139,14 +146,30 @@ class Prefill:
     the state of one prefill: rows of `count` (P,) real tokens, right-padded
     to one width, starting from nothing. row src[i] is stored in slot dst[i],
     so a prompt computed once fills the slots of all its samples.
+
+    past, prefix: a row need not start from nothing. its first past[row] tokens, full
+    pages, are in the pool already, in pages prefix[row] (page 0 where a row has
+    fewer than another); ids, count, width and nth are then about the rest.
     """
 
     def __init__(self, store: SlotStore, count: torch.Tensor, width: int,
-                 src: torch.Tensor, dst: torch.Tensor, pages: torch.Tensor | None = None):
+                 src: torch.Tensor, dst: torch.Tensor, pages: torch.Tensor | None = None,
+                 past: torch.Tensor | None = None, prefix: torch.Tensor | None = None):
         """pages (3, m), for a PagedStore: row, nth page of its prompt, page to write."""
         self.store, self.count, self.src, self.dst, self.pages = store, count, src, dst, pages
         at = torch.arange(width, device=count.device)
         self.position_ids = at.expand(len(count), width)
+        self.prefix = prefix
+        self.masks: dict[int | None, torch.Tensor] = {}
+        if prefix is not None:
+            self.position_ids = past[:, None] + at
+            old = torch.arange(prefix.size(1) * BLOCK, device=count.device).expand(len(count), -1)
+            keys = torch.cat([old, self.position_ids], 1)       # every key's position
+            back = self.position_ids[:, :, None] - keys[:, None]
+            seen = back >= 0
+            seen[:, :, : old.size(1)] &= (old < past[:, None])[:, None]
+            for window in {spec.window for visit in store.plan for spec in visit.values()}:
+                self.masks[window] = (seen if window is None else seen & (back < window))[:, None]
         self.valid = at < count[:, None]
         self.biased = False     # whether any attention had a bias or a sink
 
@@ -173,6 +196,13 @@ class _PrefillVisit:
             for pool, x in ((keys, k), (values, v)):
                 x = F.pad(x, (0, 0, 0, -S % BLOCK)).unflatten(2, (-1, BLOCK))
                 pool[0].unflatten(1, (-1, BLOCK))[:, page] = x[row, :, nth].transpose(0, 1)
+        if self.state.prefix is not None:
+            assert rel_logits is None and sink is None
+            k = torch.cat([read_pages(keys, self.state.prefix), k], 2)
+            v = torch.cat([read_pages(values, self.state.prefix), v], 2)
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=self.state.masks[self.plan[name].window], scale=scale,
+                enable_gqa=q.size(1) != k.size(1))
         self.state.biased |= rel_logits is not None or sink is not None
         return attend_prefill(q, k, v, self.plan[name].window,
                               scale=scale, rel_logits=rel_logits, sink=sink)
@@ -217,7 +247,7 @@ class Decode:
         if self.table is None:
             self.masks = {w: DecodeMask(n, store.capacity, real[w], device, flex) for w in windows}
         else:
-            self.masks = {w: PagedMask(n, store.pages, self.table.size(1), real[w], device)
+            self.masks = {w: PagedMask(n, store.pages, self.table.size(1), real[w], device, flex)
                           for w in windows}
             self.at = torch.zeros(n, dtype=torch.long, device=device)   # where in the pool to write
             self.rows = torch.zeros_like(self.rows)     # the pool is one row

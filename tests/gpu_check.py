@@ -144,6 +144,15 @@ def check(name: str) -> dict:
         assert bool(p.stats["parked"]) == (pages == 10), p.stats
         check_sleep(p, work, tokens(got))
         del p
+    if not moe:     # prompts that begin with earlier ones and their answers
+        p = Engine(model, max_slots=12, max_len=512, dtype=torch.float32, compile=True, paged=True,
+                   prefix_cache=True, verbose=False)
+        assert tokens(p.generate(work)) == tokens(got)
+        turns = [Request([*r.prompt_ids, *r.tokens, 5, 6], max_new_tokens=20, seed=r.request)
+                 for r in got if 128 < len(r.prompt_ids) + len(r.tokens) < 480]
+        assert tokens(p.generate(turns)) == tokens(e.generate(turns)), "not the same tokens from a cached prefix"
+        assert p.stats["cached_tokens"] >= 128 * len(turns), p.stats
+        del p
     # prompts computed by a second engine, into rows and into pages
     first = Engine(model, max_slots=4, max_len=320, dtype=torch.float32, verbose=False,
                    device="cuda:1" if args.prefill_gpu else "cuda:0")

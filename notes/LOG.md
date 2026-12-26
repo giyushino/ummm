@@ -2,6 +2,23 @@
 
 Newest first. What was decided and measured, and on what evidence.
 
+## 2026-12-25: prefix cache
+
+`Engine(paged=True, prefix_cache=True)`, `ummm serve --prefix-cache`; off by default. **Checked on the cpu only:
+the gpus were taken.** Not for grpo as it is: samples share their prompt already, prefill is 1% of W1, and
+new weights empty it. For chats, tools, long system prompts.
+
+- Full pages (128 tokens) are named by a hash of all tokens up to their end, and stay when nobody holds them
+  until memory is needed, longest unused first. Answers are remembered too, so a chat's next turn finds them,
+  if its template repeats them as they were (one that drops the thinking part doesn't).
+- A cached prefix is copied out of the pages and read under an explicit mask, which has no flash kernel.
+  Prompts with nothing cached prefill apart, as before.
+- Requests that arrive together don't find each other's prefix: it is looked up before any is computed.
+- The paged cache now also runs on a cpu, without flex, so `tests/prefix.py` covers paging as well.
+- Qwen3 0.6B, fp32 on a cpu, a chat of 2,000 tokens, prefill of the 2nd and 3rd turn: 2,359 and 2,341 ms
+  without, 279 and 246 with it, the same greedy tokens (8 a turn; the box was busy with tests).
+- To measure: the time to the first token with it, and whether plain paged throughput is unchanged.
+
 ## 2026-12-25: sleep, and grpo on several gpus
 
 **Cpu and gloo only: the gpus were taken. Nothing here has run on cuda or nccl yet.**
